@@ -1,0 +1,61 @@
+[package]
+name = "patchbay"
+version = "0.2.0"
+description = "Windows soundboard and virtual microphone router"
+authors = ["PatchBay"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "patchbay_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tokio = { version = "1", features = ["process", "fs", "io-util", "time", "sync", "rt"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+futures-util = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Audio
+wasapi = "0.28"
+rtrb = "0.3"
+nnnoiseless = { version = "0.5", default-features = false }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "mkv"] }
+rubato = "0.15"
+rustfft = "6"
+hound = "3"
+# Same version the wasapi crate uses, for process names and thread priority.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+# The audio thread runs DSP per sample; an unoptimized build cannot keep up in
+# real time, so dependencies and our own DSP are optimized in dev builds too.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

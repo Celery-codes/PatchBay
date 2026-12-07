@@ -1,0 +1,50 @@
+name: Release
+
+# Pushing a version tag (v1.2.3) builds the Windows installer, signs the
+# update package, and publishes both as a GitHub release. Installed copies of
+# PatchBay find the new version through that release's latest.json.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: PatchBay v__VERSION__
+          releaseBody: |
+            Download **PatchBay_x64-setup.exe** below and run it. Already installed? PatchBay will offer this update by itself.
+
+            Windows may show a "Windows protected your PC" notice because the installer isn't code-signed: choose **More info → Run anyway**.
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true

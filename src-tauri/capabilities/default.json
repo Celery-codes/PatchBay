@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "What the PatchBay window may do. App behaviour goes through PatchBay's own commands; only events and file-drop come from the core.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "core:webview:default",
+    "core:window:default",
+    "core:app:default"
+  ]
+}
