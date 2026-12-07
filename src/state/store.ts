@@ -119,6 +119,7 @@ export const useApp = create<AppState>((set, get) => {
       api.capture.onState(async () => set({ captureState: await api.capture.state() }))
       api.capture.onPending(() => void takePendingClip())
       api.update.onAvailable((update) => set({ update }))
+      api.app.onNotice((lastError) => set({ lastError }))
       api.update.onProgress((p) => {
         // "No update" and errors are momentary notices; clear them after a bit.
         set({ updateProgress: p })

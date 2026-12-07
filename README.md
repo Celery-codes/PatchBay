@@ -4,7 +4,7 @@ A Windows soundboard and virtual microphone. PatchBay mixes your real mic, sound
 
 ## Install
 
-1. Download **PatchBay_x64-setup.exe** from the [latest release](https://github.com/Celery-codes/PatchBay/releases/latest) and run it.
+1. Download the **PatchBay_…_x64-setup.exe** file from the [latest release](https://github.com/Celery-codes/PatchBay/releases/latest) and run it.
    Windows may show "Windows protected your PC" because the installer is not code-signed — choose **More info → Run anyway**.
 2. On first launch the setup guide installs **VB-CABLE**, the free virtual audio driver PatchBay sends its mix through (one-time, needs admin rights).
 3. In your call app, pick **CABLE Output (VB-Audio Virtual Cable)** as the microphone.

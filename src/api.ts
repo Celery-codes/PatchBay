@@ -176,6 +176,8 @@ export const api = {
     onPending: (cb: () => void): Unsubscribe => on('capture:pending', cb)
   },
   app: {
+    /** One-line problems worth showing (e.g. a hotkey another program owns). */
+    onNotice: (cb: (message: string) => void): Unsubscribe => on('app:notice', cb),
     version: (): Promise<string> => call('app_version'),
     quit: (): Promise<void> => call('app_quit')
   },

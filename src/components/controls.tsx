@@ -126,7 +126,9 @@ export function Button({
   )
 }
 
-/** Captures a key combo and reports it as an Electron accelerator string. */
+/** Captures a key combo as "Control+Shift+K". Keys are named by physical
+    position (W3C `code`), which is what the native global-hotkey parser reads —
+    so Shift+1 is "Shift+1", never "Shift+!". */
 export function HotkeyInput({
   value,
   onChange
@@ -148,10 +150,8 @@ export function HotkeyInput({
           if (e.altKey) mods.push('Alt')
           if (e.shiftKey) mods.push('Shift')
           if (e.metaKey) mods.push('Super')
-          let key = e.key
-          if (['Control', 'Alt', 'Shift', 'Meta'].includes(key)) return
-          if (key === ' ') key = 'Space'
-          if (key.length === 1) key = key.toUpperCase()
+          if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key) || !e.code) return
+          const key = e.code.replace(/^Key(?=[A-Z]$)/, '').replace(/^Digit(?=\d$)/, '')
           onChange([...mods, key].join('+'))
         }}
         className="w-full rounded-md border border-line bg-overlay px-2.5 py-1.5 text-[13px] outline-none focus:border-accent"

@@ -474,9 +474,11 @@ pub fn register_hotkeys(app: &AppHandle) {
         wanted.push((h, "capture:recordToggle".to_string()));
     }
 
+    let mut failed: Vec<String> = Vec::new();
     for (accelerator, action) in wanted {
         let Ok(shortcut) = Shortcut::from_str(&accelerator) else {
             eprintln!("[hotkeys] unsupported hotkey {accelerator}");
+            failed.push(accelerator);
             continue;
         };
         if map.contains_key(&shortcut.id()) {
@@ -487,8 +489,19 @@ pub fn register_hotkeys(app: &AppHandle) {
                 map.insert(shortcut.id(), action);
             }
             // Usually: another program already owns the combination.
-            Err(e) => eprintln!("[hotkeys] could not register {accelerator}: {e}"),
+            Err(e) => {
+                eprintln!("[hotkeys] could not register {accelerator}: {e}");
+                failed.push(accelerator);
+            }
         }
+    }
+    drop(map);
+    if !failed.is_empty() {
+        let list = failed.join(", ").replace("Control", "Ctrl");
+        let _ = app.emit(
+            "app:notice",
+            format!("Hotkey unavailable (in use by another program?): {list}"),
+        );
     }
 }
 

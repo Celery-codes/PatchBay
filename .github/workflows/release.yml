@@ -42,7 +42,7 @@ jobs:
           tagName: v__VERSION__
           releaseName: PatchBay v__VERSION__
           releaseBody: |
-            Download **PatchBay_x64-setup.exe** below and run it. Already installed? PatchBay will offer this update by itself.
+            Download the **x64-setup.exe** file below and run it. Already installed? PatchBay will offer this update by itself.
 
             Windows may show a "Windows protected your PC" notice because the installer isn't code-signed: choose **More info → Run anyway**.
           releaseDraft: false
