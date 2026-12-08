@@ -1,6 +1,6 @@
 {
   "name": "patchbay",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Windows soundboard and virtual microphone router. Mixes your mic, sound clips, and shared app audio into a virtual mic any program can use.",
   "author": "PatchBay",
   "license": "MIT",
