@@ -1,7 +1,7 @@
 //! The mix bus. Everything audible in the virtual mic flows through here.
 //!
 //! ```text
-//!   mic (WASAPI capture) ─ micGain ─[RNNoise?]─ highpass(DC block) ─[gate?]─ micBus ─┐
+//!   mic (WASAPI capture) ─ micGain ─[RNNoise?]─ highpass ─[gate?]─[voice changer?]─ micBus ─┐
 //!   clip voices ─ per-pad gain ─ clipBus (× clipGain) ─[Soundboard→mic ON]───────────┤
 //!   shared audio (WASAPI loopback) ─ sharedGain ─[Audio Sharing ON only]─────────────┤
 //!                                                                                    ▼
@@ -15,7 +15,7 @@
 //! * The whole graph runs at a fixed 48 kHz. Windows endpoints, WASAPI
 //!   loopback and VB-CABLE all default to 48 kHz, so one fixed rate end to end
 //!   means no resampler stages in the voice path.
-//! * Voice processing (RNNoise, gate) lives on the mic branch only and is
+//! * Voice processing (RNNoise, gate, voice changer) lives on the mic branch only and is
 //!   bypassed — not just zeroed — when disabled. Clips and shared audio can
 //!   never be eaten by voice processing.
 //! * Shared (loopback) audio is NOT sent to the local monitor: it is the
@@ -34,6 +34,7 @@ use std::sync::Arc;
 use super::dsp::{
     clip_volume_curve, push_frames, Denoiser, DriftReader, Gate, Highpass, Limiter, SmoothGain,
 };
+use super::voice::VoiceChanger;
 
 pub const SPECTRUM_SIZE: usize = 2048;
 /// Fade applied when a clip is stopped by hand, so it never ends on a click.
@@ -165,6 +166,7 @@ pub struct Mixer {
     gate_enabled: bool,
     denoiser: Option<Denoiser>,
     suppression: bool,
+    voice: Option<Box<VoiceChanger>>,
     limiter: Limiter,
 
     pub mic_in: Option<DriftReader>,
@@ -209,6 +211,7 @@ impl Mixer {
             gate_enabled: false,
             denoiser: None,
             suppression: false,
+            voice: None,
             limiter: Limiter::new(),
             mic_in: None,
             shared_in: None,
@@ -279,6 +282,15 @@ impl Mixer {
     }
     pub fn suppression_enabled(&self) -> bool {
         self.suppression
+    }
+    /// Install or remove the voice changer. Like the denoiser it is built by
+    /// the caller, and the old one is handed back so it is also freed off the
+    /// audio thread's lock.
+    pub fn set_voice(&mut self, voice: Option<Box<VoiceChanger>>) -> Option<Box<VoiceChanger>> {
+        std::mem::replace(&mut self.voice, voice)
+    }
+    pub fn voice_mut(&mut self) -> Option<&mut VoiceChanger> {
+        self.voice.as_deref_mut()
     }
 
     // ── Clips ────────────────────────────────────────────────────────────────
@@ -454,6 +466,11 @@ impl Mixer {
         self.highpass.process(&mut self.mic);
         if self.gate_enabled {
             self.gate.process(&mut self.mic);
+        }
+        // After the gate, so echo and reverb tails ring out naturally when the
+        // gate closes; before the meters, so they show what the call hears.
+        if let Some(voice) = self.voice.as_mut() {
+            voice.process(&mut self.mic);
         }
         self.mic_level.add(&self.mic);
         for frame in self.mic.chunks_exact(2) {
@@ -660,6 +677,35 @@ mod tests {
         push_frames(&mut ptx, &tone(7200, 0.5));
         m.render(4800);
         assert!(peak(&m.monitor) > 0.2);
+    }
+
+    #[test]
+    fn voice_changer_alters_the_mic_but_never_the_soundboard() {
+        use crate::audio::voice::{VoiceChanger, VoiceParams};
+        let (tx, _rx) = channel();
+        let mut m = Mixer::new(tx);
+        m.set_clip_gain(1.0);
+        // Slow ring modulation at full depth turns a steady tone into a pulsing one.
+        let params = VoiceParams { ring_hz: 5.0, ring_mix: 1.0, ..Default::default() };
+        m.set_voice(Some(Box::new(VoiceChanger::new(params))));
+        m.render(4800);
+        let steady = |buf: &[f32]| {
+            let peaks: Vec<f32> = buf.chunks(480).map(peak).collect();
+            peaks.iter().fold(f32::MAX, |a, b| a.min(*b)) / peaks.iter().fold(0f32, |a, b| a.max(*b))
+        };
+        m.add_voice(Voice::new("a".into(), tone(9600, 0.5), 0, 9600, false, 1.0, Route::ClipBus));
+        m.render(4800);
+        assert!(steady(&m.master) > 0.9, "clips pass through unprocessed");
+        m.stop_all();
+        m.render(4800);
+
+        let (mut ptx, prx) = rtrb::RingBuffer::new(96_000);
+        m.mic_in = Some(DriftReader::new(prx, 2400));
+        push_frames(&mut ptx, &tone(7200, 0.5));
+        m.render(4800);
+        assert!(peak(&m.master) > 0.2, "mic still reaches the call");
+        assert!(steady(&m.master) < 0.5, "and is processed by the voice changer");
+        assert!(m.set_voice(None).is_some(), "the old changer is handed back for disposal");
     }
 
     #[test]

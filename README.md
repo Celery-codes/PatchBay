@@ -14,6 +14,7 @@ PatchBay updates itself: when a new version is published it offers to install it
 ## What it does
 
 - **Soundboard** — pads with per-sound volume, colour, crop, global hotkeys and one-shot / loop / hold-to-play modes. Import files, drag and drop, or paste a link.
+- **Voice changer** — built-in voices (deep, demon, robot, radio and more) plus an editor for your own. Affects your mic only. Share a voice as a paste code or a `.pbvoice` file, and switch voices with hotkeys.
 - **Mic processing** — noise suppression (RNNoise), noise gate, input gain, and a limiter on the output.
 - **Audio sharing** — send all system audio, or one program's audio, into the call.
 - **Live capture** — a rolling buffer so you can clip the last few seconds after something happens, plus manual recording.
@@ -29,6 +30,8 @@ PatchBay updates itself: when a new version is published it offers to install it
 | Mixer, DSP, device streams, decoding | `src-tauri/src/audio/` |
 | Settings, routing, hotkeys, tray, window lifecycle | `src-tauri/src/app.rs` |
 | Sound library and imports | `src-tauri/src/library.rs` |
+| Voice changer engine and built-in voices | `src-tauri/src/audio/voice.rs` |
+| Custom voices, voice hotkeys, share format | `src-tauri/src/voices.rs` |
 | Commands the UI calls | `src-tauri/src/commands.rs` |
 | UI ↔ native bridge | `src/api.ts` |
 

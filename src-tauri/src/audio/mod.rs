@@ -6,6 +6,7 @@ pub mod devices;
 pub mod dsp;
 pub mod io;
 pub mod mixer;
+pub mod voice;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,6 +20,7 @@ use rustfft::{Fft, FftPlanner};
 use dsp::{clip_volume_curve, Denoiser, DriftReader};
 use io::{LoopbackTarget, OutputSource, StreamEvent, StreamHandle, StreamKind};
 use mixer::{CaptureSource, Levels, Mixer, Route, Voice, SPECTRUM_SIZE};
+use voice::{VoiceChanger, VoiceParams};
 
 const RATE: f64 = 48_000.0;
 /// Cushion (frames) held in each cross-device ring = latency added per hop.
@@ -74,6 +76,8 @@ pub struct Engine {
     stream_events: Sender<StreamEvent>,
     buffers: Mutex<HashMap<String, Arc<Vec<f32>>>>,
     spectrum: Mutex<Spectrum>,
+    /// The voice currently in the mixer (None = voice changer off).
+    voice: Mutex<Option<VoiceParams>>,
 }
 
 fn alive(handle: &Option<StreamHandle>) -> bool {
@@ -102,6 +106,7 @@ impl Engine {
                 freq: vec![Complex32::new(0.0, 0.0); SPECTRUM_SIZE],
                 smoothed: vec![0.0; SPECTRUM_SIZE / 2],
             }),
+            voice: Mutex::new(None),
         }
     }
 
@@ -292,6 +297,33 @@ impl Engine {
         // Built here, off the audio thread: the RNNoise state is a few MB.
         let denoiser = enabled.then(Denoiser::new);
         self.mixer.lock().set_suppression(denoiser);
+    }
+
+    /// Turn the voice changer on with `params`, switch voices, or turn it off
+    /// (None). A no-op when nothing changed, so it is safe to call after every
+    /// settings write.
+    pub fn set_voice(&self, params: Option<VoiceParams>) {
+        let mut current = self.voice.lock();
+        if *current == params {
+            return;
+        }
+        match params {
+            None => {
+                // Taken out under the lock, freed after it is released.
+                let old = self.mixer.lock().set_voice(None);
+                drop(old);
+            }
+            Some(p) => {
+                let switched = self.mixer.lock().voice_mut().map(|v| v.set_params(p)).is_some();
+                if !switched {
+                    // Built here, off the audio thread: it allocates its buffers.
+                    let changer = Box::new(VoiceChanger::new(p));
+                    let old = self.mixer.lock().set_voice(Some(changer));
+                    drop(old);
+                }
+            }
+        }
+        *current = params;
     }
 
     // ── Clips ────────────────────────────────────────────────────────────────
@@ -499,6 +531,20 @@ mod tests {
         assert_eq!((s, e, cropped), (0, 96_000, false));
         let (s, e, _) = Engine::clamp_trim(96_000, Some(5.0), Some(1.0));
         assert_eq!((s, e), (96_000, 96_000));
+    }
+
+    #[test]
+    fn voice_changer_turns_on_switches_and_turns_off() {
+        let (ev, _evr) = std::sync::mpsc::channel();
+        let (cc, _ccr) = std::sync::mpsc::channel();
+        let engine = Engine::new(ev, cc);
+        assert!(engine.mixer().voice_mut().is_none());
+        engine.set_voice(voice::builtin("deep"));
+        assert!(engine.mixer().voice_mut().unwrap().latency_frames() > 0);
+        engine.set_voice(voice::builtin("radio"));
+        assert_eq!(engine.mixer().voice_mut().unwrap().latency_frames(), 0, "radio adds no delay");
+        engine.set_voice(None);
+        assert!(engine.mixer().voice_mut().is_none());
     }
 
     #[test]

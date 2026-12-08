@@ -21,6 +21,8 @@ import type {
   ToolStatus,
   UpdateInfo,
   UpdateProgress,
+  VoiceParams,
+  VoicePreset,
   VoicemodScanResult
 } from '@shared/types'
 
@@ -164,6 +166,29 @@ export const api = {
     monitorOverride: (on: boolean): Promise<void> => call('monitor_override', { on }),
     spectrum: (on: boolean): Promise<void> => call('spectrum_enable', { on }),
     onMeters: (cb: (frame: MeterFrame) => void): Unsubscribe => on('meters', cb)
+  },
+  voices: {
+    list: (): Promise<VoicePreset[]> => call('voices_list'),
+    /** Create a custom voice (id null) or update one. */
+    save: (
+      id: string | null,
+      name: string,
+      params: VoiceParams
+    ): Promise<{ id: string; voices: VoicePreset[] }> => call('voice_save', { id, name, params }),
+    remove: (id: string): Promise<VoicePreset[]> => call('voice_delete', { id }),
+    setHotkey: (id: string, hotkey: string | null): Promise<VoicePreset[]> =>
+      call('voice_set_hotkey', { id, hotkey }),
+    /** Audition unsaved settings on the live mic; null ends the audition. */
+    preview: (params: VoiceParams | null): Promise<void> => call('voice_preview', { params }),
+    exportCode: (id: string): Promise<string> => call('voice_export_code', { id }),
+    /** Resolves to false if the save dialog was cancelled. */
+    exportFile: (id: string): Promise<boolean> => call('voice_export_file', { id }),
+    importCode: (text: string): Promise<{ id: string; voices: VoicePreset[] }> =>
+      call('voice_import_code', { text }),
+    /** Resolves to null if the file dialog was cancelled. */
+    importFile: (): Promise<{ id: string; voices: VoicePreset[] } | null> =>
+      call('voice_import_file'),
+    onChanged: (cb: (voices: VoicePreset[]) => void): Unsubscribe => on('voices:changed', cb)
   },
   capture: {
     state: (): Promise<CaptureState> => call('capture_state'),

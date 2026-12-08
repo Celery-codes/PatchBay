@@ -94,9 +94,25 @@ impl Default for CaptureSettings {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct VoiceSettings {
+    pub enabled: bool,
+    /// Id of the selected voice, built-in or custom (see `voices::VoiceStore`).
+    pub voice_id: String,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self { enabled: false, voice_id: "deep".to_string() }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct HotkeySettings {
     pub clip_that: Option<String>,
     pub record_toggle: Option<String>,
+    /// Turns the voice changer on and off.
+    pub voice_toggle: Option<String>,
 }
 
 impl Default for HotkeySettings {
@@ -104,6 +120,7 @@ impl Default for HotkeySettings {
         Self {
             clip_that: Some("Control+Shift+C".to_string()),
             record_toggle: Some("Control+Shift+R".to_string()),
+            voice_toggle: None,
         }
     }
 }
@@ -130,6 +147,8 @@ pub struct AppSettings {
     pub gate_threshold_db: f32,
     pub noise_suppression: bool,
     pub monitor_enabled: bool,
+    /// Voice changer, on the mic path only.
+    pub voice: VoiceSettings,
 
     pub soundboard_to_mic: bool,
     pub preview_volume: f32,
@@ -164,6 +183,7 @@ impl Default for AppSettings {
             gate_threshold_db: -50.0,
             noise_suppression: true,
             monitor_enabled: false,
+            voice: VoiceSettings::default(),
             soundboard_to_mic: true,
             preview_volume: 1.0,
             share: ShareSettings::default(),
@@ -330,6 +350,7 @@ mod tests {
         assert_eq!(s.theme, "light");
         assert_eq!(s.hotkeys.record_toggle, None);
         assert!(s.noise_suppression, "missing keys take defaults");
+        assert!(!s.voice.enabled, "the voice changer is off until asked for");
         assert!(s.close_to_tray);
 
         let lib = json!({

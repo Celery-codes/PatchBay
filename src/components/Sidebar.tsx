@@ -36,6 +36,15 @@ const items: { id: Page; label: string; icon: JSX.Element }[] = [
     )
   },
   {
+    id: 'voices',
+    label: 'Voices',
+    icon: (
+      <svg viewBox="0 0 16 16" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+        <path d="M2 6.5v3M5 4v8M8 1.5v13M11 4v8M14 6.5v3" />
+      </svg>
+    )
+  },
+  {
     id: 'mic',
     label: 'Mic',
     icon: (

@@ -56,6 +56,13 @@ export interface AppSettings {
   noiseSuppression: boolean
   monitorEnabled: boolean
 
+  /** Voice changer, applied to the mic only. */
+  voice: {
+    enabled: boolean
+    /** Id of the selected voice, from `api.voices.list()`. */
+    voiceId: string
+  }
+
   /** When false, soundboard/Discover clips are previewed locally only and are
       NOT sent through the virtual mic — your call hears just your raw voice. */
   soundboardToMic: boolean
@@ -78,6 +85,8 @@ export interface AppSettings {
   hotkeys: {
     clipThat: string | null
     recordToggle: string | null
+    /** Turns the voice changer on and off. */
+    voiceToggle: string | null
   }
 
   routerKind: 'vbcable' | 'custom'
@@ -90,6 +99,81 @@ export interface AppSettings {
   closeToTray: boolean
   /** Look for a new version on startup and offer it in the app. */
   autoCheckUpdates: boolean
+}
+
+/** The effect settings that make up a voice. Mirrors `VoiceParams` in
+    src-tauri/src/audio/voice.rs, which also enforces the ranges. */
+export interface VoiceParams {
+  /** Semitones. */
+  pitch: number
+  /** Semitones: apparent size of the speaker, independent of pitch. */
+  formant: number
+  layerPitch: number
+  layerMix: number
+  robotMix: number
+  robotHz: number
+  whisperMix: number
+  ringHz: number
+  ringMix: number
+  drive: number
+  lowDb: number
+  highDb: number
+  /** 0 = that edge of the band-limit is off. */
+  bandLowHz: number
+  bandHighHz: number
+  tremoloHz: number
+  tremoloDepth: number
+  chorusMix: number
+  chorusRateHz: number
+  chorusDepthMs: number
+  echoMs: number
+  echoFeedback: number
+  echoMix: number
+  reverbSize: number
+  reverbMix: number
+  gainDb: number
+}
+
+/** A voice that changes nothing; the starting point for a new voice. */
+export const NEUTRAL_VOICE: VoiceParams = {
+  pitch: 0,
+  formant: 0,
+  layerPitch: -12,
+  layerMix: 0,
+  robotMix: 0,
+  robotHz: 110,
+  whisperMix: 0,
+  ringHz: 60,
+  ringMix: 0,
+  drive: 0,
+  lowDb: 0,
+  highDb: 0,
+  bandLowHz: 0,
+  bandHighHz: 0,
+  tremoloHz: 5,
+  tremoloDepth: 0,
+  chorusMix: 0,
+  chorusRateHz: 1,
+  chorusDepthMs: 3,
+  echoMs: 250,
+  echoFeedback: 0.3,
+  echoMix: 0,
+  reverbSize: 0.5,
+  reverbMix: 0,
+  gainDb: 0
+}
+
+/** One voice the voice changer offers. */
+export interface VoicePreset {
+  id: string
+  name: string
+  description: string
+  /** Delay this voice adds to the mic; 0 for voices that only filter. */
+  delayMs: number
+  params: VoiceParams
+  /** Built-in voices cannot be edited or deleted, only copied. */
+  builtin: boolean
+  hotkey: string | null
 }
 
 export type DeepPartial<T> = {
@@ -220,11 +304,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   gateThresholdDb: -50,
   noiseSuppression: true,
   monitorEnabled: false,
+  voice: { enabled: false, voiceId: 'deep' },
   soundboardToMic: true,
   previewVolume: 1,
   share: { enabled: false, mode: 'system', pid: null, processName: null },
   capture: { source: 'shared', rollingSeconds: 30, clipSeconds: 10 },
-  hotkeys: { clipThat: 'Control+Shift+C', recordToggle: 'Control+Shift+R' },
+  hotkeys: { clipThat: 'Control+Shift+C', recordToggle: 'Control+Shift+R', voiceToggle: null },
   routerKind: 'vbcable',
   setupComplete: false,
   launchOnStartup: false,

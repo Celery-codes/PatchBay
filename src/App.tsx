@@ -6,6 +6,7 @@ import StatusBar from '@/components/StatusBar'
 import SoundboardPage from '@/components/SoundboardPage'
 import DiscoverPage from '@/components/DiscoverPage'
 import CapturePage from '@/components/CapturePage'
+import VoicesPage from '@/components/VoicesPage'
 import MicPage from '@/components/MicPage'
 import SettingsPage from '@/components/SettingsPage'
 import SetupWizard from '@/components/SetupWizard'
@@ -53,6 +54,7 @@ export default function App(): JSX.Element {
               {page === 'soundboard' && <SoundboardPage />}
               {page === 'discover' && <DiscoverPage />}
               {page === 'capture' && <CapturePage />}
+              {page === 'voices' && <VoicesPage />}
               {page === 'mic' && <MicPage />}
               {page === 'settings' && <SettingsPage />}
             </motion.div>

@@ -13,10 +13,12 @@ use tauri_plugin_dialog::DialogExt;
 use crate::app::{self, state, Hold};
 use crate::audio::decode;
 use crate::audio::devices::{self, DeviceInfo, ProcessInfo};
+use crate::audio::voice::VoiceParams;
 use crate::audio::PlayMode;
 use crate::types::{
     AppSettings, CommunityPage, Library, LoopbackStatus, RouterStatus, ToolStatus, UpdateInfo,
 };
+use crate::voices::{self, VoiceInfo};
 use crate::{tuna, updater, vbcable};
 
 type Res<T> = Result<T, String>;
@@ -377,6 +379,137 @@ pub fn monitor_override(app: AppHandle, on: bool) {
 #[tauri::command]
 pub fn spectrum_enable(app: AppHandle, on: bool) {
     state(&app).spectrum_on.store(on, Ordering::SeqCst);
+}
+
+// ── Voices ──────────────────────────────────────────────────────────────────
+
+/// After any change to the voices: update the engine (the active voice may
+/// have been edited), rebind voice hotkeys, and tell every listener.
+fn voices_changed(app: &AppHandle) -> Vec<VoiceInfo> {
+    app::refresh_engine(app);
+    app::register_hotkeys(app);
+    let list = state(app).voices.list();
+    let _ = app.emit("voices:changed", &list);
+    list
+}
+
+/// Every voice the changer offers: built-in first, then the user's own.
+#[tauri::command]
+pub fn voices_list(app: AppHandle) -> Vec<VoiceInfo> {
+    state(&app).voices.list()
+}
+
+#[derive(Serialize)]
+pub struct VoiceSaved {
+    id: String,
+    voices: Vec<VoiceInfo>,
+}
+
+/// Create a custom voice (no `id`) or update one.
+#[tauri::command]
+pub fn voice_save(app: AppHandle, id: Option<String>, name: String, params: VoiceParams) -> Res<VoiceSaved> {
+    let id = state(&app).voices.upsert(id.as_deref(), &name, params)?;
+    Ok(VoiceSaved { id, voices: voices_changed(&app) })
+}
+
+#[tauri::command]
+pub async fn voice_delete(app: AppHandle, id: String) -> Res<Vec<VoiceInfo>> {
+    blocking(move || {
+        state(&app).voices.remove(&id)?;
+        // Deleting the voice in use turns the changer off rather than leaving
+        // the settings pointing at nothing.
+        if state(&app).settings.lock().voice.voice_id == id {
+            app::apply_settings(&app, &serde_json::json!({ "voice": { "enabled": false, "voiceId": "deep" } }));
+        }
+        Ok(voices_changed(&app))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub fn voice_set_hotkey(app: AppHandle, id: String, hotkey: Option<String>) -> Res<Vec<VoiceInfo>> {
+    state(&app).voices.set_hotkey(&id, hotkey.as_deref())?;
+    Ok(voices_changed(&app))
+}
+
+/// Audition unsaved settings from the editor (None ends the audition).
+#[tauri::command]
+pub fn voice_preview(app: AppHandle, params: Option<VoiceParams>) {
+    *state(&app).voice_preview.lock() = params.map(VoiceParams::sanitized);
+    app::refresh_engine(&app);
+}
+
+fn voice_by_id(app: &AppHandle, id: &str) -> Res<VoiceInfo> {
+    state(app).voices.list().into_iter().find(|v| v.id == id).ok_or("That voice no longer exists.".to_string())
+}
+
+/// The voice as a one-line code to paste to a friend.
+#[tauri::command]
+pub fn voice_export_code(app: AppHandle, id: String) -> Res<String> {
+    let v = voice_by_id(&app, &id)?;
+    Ok(voices::to_code(&v.name, &v.params))
+}
+
+/// Save the voice as a `.pbvoice` file. Returns false if the dialog was cancelled.
+#[tauri::command]
+pub async fn voice_export_file(app: AppHandle, id: String) -> Res<bool> {
+    blocking(move || {
+        let v = voice_by_id(&app, &id)?;
+        let file_name: String =
+            v.name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+        let Some(path) = app
+            .dialog()
+            .file()
+            .set_title("Save voice")
+            .set_file_name(format!("{}.pbvoice", file_name.trim()))
+            .add_filter("PatchBay voice", &["pbvoice"])
+            .blocking_save_file()
+            .and_then(|f| f.into_path().ok())
+        else {
+            return Ok(false);
+        };
+        std::fs::write(&path, voices::to_file_text(&v.name, &v.params))
+            .map_err(|e| format!("Couldn't save the voice: {e}"))?;
+        Ok(true)
+    })
+    .await?
+}
+
+fn import_voice(app: &AppHandle, text: &str) -> Res<VoiceSaved> {
+    let (name, params) = voices::parse_shared(text)?;
+    let id = state(app).voices.upsert(None, &name, params)?;
+    Ok(VoiceSaved { id, voices: voices_changed(app) })
+}
+
+/// Add a voice from a pasted code (or pasted file contents).
+#[tauri::command]
+pub fn voice_import_code(app: AppHandle, text: String) -> Res<VoiceSaved> {
+    import_voice(&app, &text)
+}
+
+/// Pick a `.pbvoice` file and add it. Returns None if the dialog was cancelled.
+#[tauri::command]
+pub async fn voice_import_file(app: AppHandle) -> Res<Option<VoiceSaved>> {
+    blocking(move || {
+        let Some(path) = app
+            .dialog()
+            .file()
+            .set_title("Import voice")
+            .add_filter("PatchBay voice", &["pbvoice", "json", "txt"])
+            .blocking_pick_file()
+            .and_then(|f| f.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        // A voice is tiny; refuse to slurp something that clearly is not one.
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+        if size > 64 * 1024 {
+            return Err("That isn't a PatchBay voice.".to_string());
+        }
+        let text = std::fs::read_to_string(&path).map_err(|_| "That isn't a PatchBay voice.".to_string())?;
+        import_voice(&app, &text).map(Some)
+    })
+    .await?
 }
 
 // ── Live capture ────────────────────────────────────────────────────────────

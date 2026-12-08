@@ -7,6 +7,7 @@ mod tuna;
 mod types;
 mod updater;
 mod voicemod;
+mod voices;
 mod vbcable;
 
 pub fn run() {
@@ -61,6 +62,15 @@ pub fn run() {
             commands::preview_segment,
             commands::monitor_override,
             commands::spectrum_enable,
+            commands::voices_list,
+            commands::voice_save,
+            commands::voice_delete,
+            commands::voice_set_hotkey,
+            commands::voice_preview,
+            commands::voice_export_code,
+            commands::voice_export_file,
+            commands::voice_import_code,
+            commands::voice_import_file,
             commands::capture_state,
             commands::capture_arm,
             commands::capture_clip_that,

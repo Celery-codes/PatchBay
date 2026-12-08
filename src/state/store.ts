@@ -19,7 +19,7 @@ import { api } from '@/api'
 import { engine } from '@/audio/engine'
 import { CapturedClip, decodeClip } from '@/audio/capture'
 
-export type Page = 'soundboard' | 'discover' | 'capture' | 'mic' | 'settings'
+export type Page = 'soundboard' | 'discover' | 'capture' | 'voices' | 'mic' | 'settings'
 
 // React StrictMode double-mounts effects in dev; subscribe to native events once.
 let initStarted = false

@@ -24,10 +24,12 @@ use tauri_plugin_notification::NotificationExt;
 use crate::audio::devices::{self, DeviceInfo};
 use crate::audio::io::{LoopbackTarget, StreamEvent, StreamKind};
 use crate::audio::mixer::CaptureSource;
+use crate::audio::voice::VoiceParams;
 use crate::audio::{Engine, PlayMode};
 use crate::library::LibraryStore;
 use crate::tools::Tools;
 use crate::types::{merge_settings, AppSettings, LoopbackStatus, RouterStatus, Sound, UpdateInfo};
+use crate::voices::VoiceStore;
 
 pub const MIC_LABEL: &str = "CABLE Output (VB-Audio Virtual Cable)";
 
@@ -36,6 +38,10 @@ pub struct AppState {
     pub resource_dir: Option<PathBuf>,
     pub settings: Mutex<AppSettings>,
     pub library: LibraryStore,
+    pub voices: VoiceStore,
+    /// A voice being auditioned in the editor: overrides the saved choice
+    /// (and the on/off switch) until the editor closes.
+    pub voice_preview: Mutex<Option<VoiceParams>>,
     pub engine: Engine,
     pub tools: Tools,
     pub http: reqwest::Client,
@@ -142,6 +148,32 @@ fn apply_engine_params(state: &AppState, s: &AppSettings) {
         m.set_mic_monitor(s.monitor_enabled || state.monitor_override.load(Ordering::SeqCst));
     }
     state.engine.set_noise_suppression(s.noise_suppression);
+    // An id that no longer exists leaves the mic unchanged rather than guessing.
+    let preview = *state.voice_preview.lock();
+    let voice = preview.or_else(|| s.voice.enabled.then(|| state.voices.resolve(&s.voice.voice_id)).flatten());
+    state.engine.set_voice(voice);
+}
+
+/// Re-apply the engine settings after something outside `AppSettings`
+/// changed: a custom voice was edited, or the editor's audition started/ended.
+pub fn refresh_engine(app: &AppHandle) {
+    let st = state(app);
+    let settings = st.settings.lock().clone();
+    apply_engine_params(&st, &settings);
+}
+
+/// A voice hotkey was pressed. With an id: switch to that voice, or turn the
+/// changer off if that voice is already on. Without: the plain on/off toggle.
+pub fn voice_hotkey(app: &AppHandle, id: Option<&str>) {
+    let current = state(app).settings.lock().voice.clone();
+    let patch = match id {
+        None => serde_json::json!({ "voice": { "enabled": !current.enabled } }),
+        Some(id) if current.enabled && current.voice_id == id => {
+            serde_json::json!({ "voice": { "enabled": false } })
+        }
+        Some(id) => serde_json::json!({ "voice": { "enabled": true, "voiceId": id } }),
+    };
+    apply_settings(app, &patch);
 }
 
 /// Single funnel for settings writes, so side effects (engine, devices,
@@ -473,6 +505,12 @@ pub fn register_hotkeys(app: &AppHandle) {
     if let Some(h) = hk.record_toggle.filter(|h| !h.is_empty()) {
         wanted.push((h, "capture:recordToggle".to_string()));
     }
+    if let Some(h) = hk.voice_toggle.filter(|h| !h.is_empty()) {
+        wanted.push((h, "voice:toggle".to_string()));
+    }
+    for (h, id) in st.voices.hotkeys() {
+        wanted.push((h, format!("voice:id:{id}")));
+    }
 
     let mut failed: Vec<String> = Vec::new();
     for (accelerator, action) in wanted {
@@ -527,6 +565,10 @@ pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, key_state: ShortcutStat
             clip_that(&app);
         } else if pressed && action == "capture:recordToggle" {
             toggle_record(&app);
+        } else if pressed && action == "voice:toggle" {
+            voice_hotkey(&app, None);
+        } else if let Some(id) = action.strip_prefix("voice:id:").filter(|_| pressed) {
+            voice_hotkey(&app, Some(id));
         }
     });
 }
@@ -658,7 +700,9 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
             st.spectrum_on.store(false, Ordering::SeqCst);
             // "Test mic" restores itself from the UI; make sure a window
             // closed mid-test cannot leave hear-myself stuck on.
-            if st.monitor_override.swap(false, Ordering::SeqCst) {
+            // Likewise a voice left auditioning in the editor.
+            let auditioning = st.voice_preview.lock().take().is_some();
+            if st.monitor_override.swap(false, Ordering::SeqCst) || auditioning {
                 let settings = st.settings.lock().clone();
                 apply_engine_params(&st, &settings);
             }
@@ -829,6 +873,8 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let settings = load_settings(&data_dir);
     let st = AppState {
         library: LibraryStore::load(&data_dir),
+        voices: VoiceStore::load(&data_dir),
+        voice_preview: Mutex::new(None),
         tools: Tools::new(resource_dir.clone(), &data_dir, http.clone()),
         engine: Engine::new(stream_tx, clips_tx),
         settings: Mutex::new(settings.clone()),
