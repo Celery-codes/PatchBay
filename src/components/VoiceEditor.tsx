@@ -111,6 +111,20 @@ const MODULES: ModuleSpec[] = [
     ]
   },
   {
+    id: 'crush',
+    label: 'Low quality',
+    hint: 'A cheap, broken-sounding mic. Lower numbers sound worse.',
+    toggle: {
+      isOn: (p) => p.crushHz > 0 || p.crushBits > 0,
+      on: { crushHz: 6000, crushBits: 6 },
+      off: { crushHz: 0, crushBits: 0 }
+    },
+    sliders: [
+      { key: 'crushHz', label: 'Sample rate', min: 500, max: 20000, step: 100, format: plain('Hz') },
+      { key: 'crushBits', label: 'Bit depth', min: 2, max: 16, step: 1, format: plain('bit') }
+    ]
+  },
+  {
     id: 'tremolo',
     label: 'Tremolo',
     hint: 'Volume wobble.',

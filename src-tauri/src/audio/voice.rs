@@ -2,7 +2,7 @@
 //!
 //! ```text
 //!   mic ─ [vocoder: pitch · formant · layer · robot · whisper] ─ ring mod ─ drive
-//!       ─ EQ / band-limit ─ tremolo ─ chorus ─ echo ─ reverb ─ gain
+//!       ─ EQ / band-limit ─ crush ─ tremolo ─ chorus ─ echo ─ reverb ─ gain
 //! ```
 //!
 //! A voice is nothing but a [`VoiceParams`] value: plain numbers, no code, so
@@ -49,6 +49,11 @@ pub struct VoiceParams {
     /// Band-limit (telephone / radio). 0 = that edge is off.
     pub band_low_hz: f32,
     pub band_high_hz: f32,
+    /// Low-quality crush: the sample rate the voice is chopped down to, with
+    /// no smoothing, so it aliases. 0 = off.
+    pub crush_hz: f32,
+    /// …and the bit depth it is rounded to. 0 = off.
+    pub crush_bits: f32,
     pub tremolo_hz: f32,
     pub tremolo_depth: f32,
     pub chorus_mix: f32,
@@ -79,6 +84,8 @@ impl Default for VoiceParams {
             high_db: 0.0,
             band_low_hz: 0.0,
             band_high_hz: 0.0,
+            crush_hz: 0.0,
+            crush_bits: 0.0,
             tremolo_hz: 5.0,
             tremolo_depth: 0.0,
             chorus_mix: 0.0,
@@ -107,6 +114,15 @@ impl VoiceParams {
                 fallback
             }
         };
+        // "0 = off" settings: anything at or below zero is off, the rest is
+        // held to the range the stage can work with.
+        let off_or = |v: f32, lo: f32, hi: f32| {
+            if v.is_finite() && v > 0.0 {
+                v.clamp(lo, hi)
+            } else {
+                0.0
+            }
+        };
         Self {
             pitch: c(self.pitch, -12.0, 12.0, d.pitch),
             formant: c(self.formant, -12.0, 12.0, d.formant),
@@ -122,6 +138,8 @@ impl VoiceParams {
             high_db: c(self.high_db, -18.0, 18.0, d.high_db),
             band_low_hz: c(self.band_low_hz, 0.0, 4000.0, d.band_low_hz),
             band_high_hz: c(self.band_high_hz, 0.0, 20_000.0, d.band_high_hz),
+            crush_hz: off_or(self.crush_hz, 500.0, 20_000.0),
+            crush_bits: off_or(self.crush_bits, 2.0, 16.0),
             tremolo_hz: c(self.tremolo_hz, 0.1, 40.0, d.tremolo_hz),
             tremolo_depth: c(self.tremolo_depth, 0.0, 1.0, d.tremolo_depth),
             chorus_mix: c(self.chorus_mix, 0.0, 1.0, d.chorus_mix),
@@ -204,19 +222,6 @@ pub fn builtin_voices() -> Vec<VoicePreset> {
             },
         ),
         v(
-            "female",
-            "Female",
-            "Higher pitch with a smaller, lighter tone.",
-            VoiceParams {
-                pitch: 5.5,
-                formant: 3.5,
-                whisper_mix: 0.1,
-                low_db: -3.0,
-                high_db: 3.0,
-                ..d
-            },
-        ),
-        v(
             "chipmunk",
             "Chipmunk",
             "Tiny and squeaky.",
@@ -233,6 +238,19 @@ pub fn builtin_voices() -> Vec<VoicePreset> {
             "Radio",
             "Thin, crunchy walkie-talkie.",
             VoiceParams { drive: 0.4, band_low_hz: 450.0, band_high_hz: 3000.0, ..d },
+        ),
+        v(
+            "lowquality",
+            "Low Quality",
+            "The worst mic in the lobby: blown out, tinny and crunchy.",
+            VoiceParams {
+                drive: 0.6,
+                band_low_hz: 300.0,
+                band_high_hz: 3400.0,
+                crush_hz: 5500.0,
+                crush_bits: 5.0,
+                ..d
+            },
         ),
         v(
             "ghost",
@@ -770,6 +788,10 @@ pub struct VoiceChanger {
     high_shelf: Biquad,
     band_low: [Biquad; 2],
     band_high: [Biquad; 2],
+    crush_phase: f32,
+    crush_held: f32,
+    /// Quantiser steps per unit of amplitude.
+    crush_steps: f32,
     tremolo_phase: f32,
     chorus: Vec<f32>,
     chorus_pos: usize,
@@ -807,6 +829,9 @@ impl VoiceChanger {
             high_shelf: Biquad::new(),
             band_low: [Biquad::new(); 2],
             band_high: [Biquad::new(); 2],
+            crush_phase: 1.0,
+            crush_held: 0.0,
+            crush_steps: 1.0,
             tremolo_phase: 0.0,
             chorus: vec![0.0; CHORUS_LEN],
             chorus_pos: 0,
@@ -857,6 +882,7 @@ impl VoiceChanger {
         for f in self.band_high.iter_mut() {
             f.set_pass(p.band_high_hz, false);
         }
+        self.crush_steps = 2f32.powf(p.crush_bits - 1.0);
         self.echo_delay = ((p.echo_ms / 1000.0 * SAMPLE_RATE) as usize).clamp(1, ECHO_LEN - 1);
         self.reverb_feedback = 0.7 + 0.28 * p.reverb_size;
         self.gain = db_to_gain(p.gain_db);
@@ -901,6 +927,20 @@ impl VoiceChanger {
             if p.band_high_hz > 0.0 {
                 x = self.band_high[0].process(x);
                 x = self.band_high[1].process(x);
+            }
+            if p.crush_hz > 0.0 {
+                // Sample and hold, deliberately without a filter either side:
+                // the aliasing is the sound.
+                self.crush_phase += p.crush_hz / SAMPLE_RATE;
+                if self.crush_phase >= 1.0 {
+                    self.crush_phase -= 1.0;
+                    self.crush_held = x;
+                }
+                x = self.crush_held;
+            }
+            if p.crush_bits > 0.0 {
+                // Rounding (not flooring) keeps silence silent.
+                x = (x * self.crush_steps).round() / self.crush_steps;
             }
             if p.tremolo_depth > 0.0 {
                 self.tremolo_phase = (self.tremolo_phase + p.tremolo_hz / SAMPLE_RATE).fract();
@@ -1072,6 +1112,27 @@ mod tests {
         assert!(autocorr(tail, 369).abs() < 0.3, "noise has no pitch period");
         let ratio = rms(tail) / rms(&left(&input)[24_000..]);
         assert!((0.6..1.6).contains(&ratio), "whisper level should match the voice, got {ratio}");
+    }
+
+    #[test]
+    fn crush_holds_samples_and_rounds_them_to_a_few_levels() {
+        let input = sine(300.0, 9600, 0.8);
+        let out = run(VoiceParams { crush_hz: 4800.0, crush_bits: 3.0, ..Default::default() }, input.clone());
+        let out = &out[2000..]; // past the fade-in
+        // 4800 Hz from 48 kHz: every value is held for ten frames.
+        let changes = out.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(changes <= out.len() / 10, "held samples expected, got {changes} changes");
+        // 3 bits: steps of a quarter.
+        assert!(out.iter().all(|s| (s * 4.0 - (s * 4.0).round()).abs() < 1e-6), "values off the grid");
+        let ratio = rms(out) / rms(&left(&input)[2000..]);
+        assert!((0.6..1.6).contains(&ratio), "level should hold, got {ratio}");
+        // Each half works alone, and "off" really is off.
+        let held = run(VoiceParams { crush_hz: 4800.0, ..Default::default() }, input.clone());
+        assert!(held[2000..].iter().any(|s| (s * 4.0 - (s * 4.0).round()).abs() > 1e-3), "no rounding asked for");
+        let p = VoiceParams { crush_hz: -5.0, crush_bits: f32::NAN, ..Default::default() }.sanitized();
+        assert_eq!((p.crush_hz, p.crush_bits), (0.0, 0.0));
+        let p = VoiceParams { crush_hz: 3.0, crush_bits: 99.0, ..Default::default() }.sanitized();
+        assert_eq!((p.crush_hz, p.crush_bits), (500.0, 16.0));
     }
 
     #[test]

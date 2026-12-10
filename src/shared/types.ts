@@ -121,6 +121,9 @@ export interface VoiceParams {
   /** 0 = that edge of the band-limit is off. */
   bandLowHz: number
   bandHighHz: number
+  /** Low-quality crush: sample rate and bit depth. 0 = off. */
+  crushHz: number
+  crushBits: number
   tremoloHz: number
   tremoloDepth: number
   chorusMix: number
@@ -150,6 +153,8 @@ export const NEUTRAL_VOICE: VoiceParams = {
   highDb: 0,
   bandLowHz: 0,
   bandHighHz: 0,
+  crushHz: 0,
+  crushBits: 0,
   tremoloHz: 5,
   tremoloDepth: 0,
   chorusMix: 0,

@@ -14,7 +14,7 @@ PatchBay updates itself: when a new version is published it offers to install it
 ## What it does
 
 - **Soundboard** — pads with per-sound volume, colour, crop, global hotkeys and one-shot / loop / hold-to-play modes. Import files, drag and drop, or paste a link.
-- **Voice changer** — built-in voices (deep, demon, robot, radio and more) plus an editor for your own. Affects your mic only. Share a voice as a paste code or a `.pbvoice` file, and switch voices with hotkeys.
+- **Voice changer** — built-in voices (deep, demon, robot, radio, low quality and more) plus an editor for your own. Affects your mic only. Share a voice as a paste code or a `.pbvoice` file, and switch voices with hotkeys.
 - **Mic processing** — noise suppression (RNNoise), noise gate, input gain, and a limiter on the output.
 - **Audio sharing** — send all system audio, or one program's audio, into the call.
 - **Live capture** — a rolling buffer so you can clip the last few seconds after something happens, plus manual recording.
