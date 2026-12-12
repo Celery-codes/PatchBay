@@ -4,6 +4,7 @@ import type { Sound } from '@shared/types'
 import { useApp } from '@/state/store'
 import Pad from './Pad'
 import PadEditor from './PadEditor'
+import ShareSounds from './ShareSounds'
 import { Button } from './controls'
 
 export default function SoundboardPage(): JSX.Element {
@@ -27,6 +28,7 @@ export default function SoundboardPage(): JSX.Element {
   const [addingFolder, setAddingFolder] = useState(false)
   const [folderName, setFolderName] = useState('')
   const [notice, setNotice] = useState<string | null>(null)
+  const [sharing, setSharing] = useState(false)
 
   const targetFolder = activeFolder === 'All' ? library.folders[0] : activeFolder
 
@@ -36,13 +38,16 @@ export default function SoundboardPage(): JSX.Element {
       (!search || s.name.toLowerCase().includes(search.toLowerCase()))
   )
 
-  const importPicked = async (): Promise<void> => {
-    const paths = await window.patchbay.dialog.pickAudio()
+  /** Audio files and sound packs a friend shared, picked or dropped. */
+  const importPaths = async (paths: string[]): Promise<void> => {
     if (paths.length === 0) return
     setBusy(true)
     setError(null)
+    setNotice(null)
     try {
-      setLibrary(await window.patchbay.library.importFiles(paths, targetFolder))
+      const result = await window.patchbay.library.importFiles(paths, targetFolder)
+      setLibrary(result.library)
+      setNotice(result.notice)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -50,23 +55,13 @@ export default function SoundboardPage(): JSX.Element {
     }
   }
 
-  const importDropped = async (paths: string[]): Promise<void> => {
-    if (paths.length === 0) return
-    setBusy(true)
-    setError(null)
-    try {
-      setLibrary(await window.patchbay.library.importFiles(paths, targetFolder))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
+  const importPicked = async (): Promise<void> =>
+    importPaths(await window.patchbay.dialog.pickAudio())
 
   // Files dragged in from Explorer arrive as a native event carrying real
   // paths. The ref keeps the handler pointed at the current target folder.
-  const dropHandler = useRef(importDropped)
-  dropHandler.current = importDropped
+  const dropHandler = useRef(importPaths)
+  dropHandler.current = importPaths
   useEffect(
     () =>
       window.patchbay.onFileDrop((e) => {
@@ -159,6 +154,40 @@ export default function SoundboardPage(): JSX.Element {
           <Button variant="ghost" onClick={() => void importVoicemod()} disabled={busy}>
             From Voicemod
           </Button>
+          <div className="relative">
+            <Button
+              variant="ghost"
+              onClick={() => setSharing((v) => !v)}
+              disabled={visible.length === 0}
+            >
+              Share
+            </Button>
+            {sharing && visible.length > 0 && (
+              <>
+                <div className="fixed inset-0 z-10" onClick={() => setSharing(false)} />
+                <div className="absolute right-0 top-full z-20 mt-1.5 w-[300px] rounded-lg border border-line bg-raised p-3 shadow-2xl">
+                  <div className="mb-2 text-xs font-medium">
+                    {visible.length === 1
+                      ? `Share “${visible[0].name}”`
+                      : `Share ${visible.length} sounds${
+                          activeFolder === 'All' ? '' : ` from “${activeFolder}”`
+                        }`}
+                  </div>
+                  <ShareSounds
+                    ids={visible.map((s) => s.id)}
+                    name={
+                      visible.length === 1
+                        ? visible[0].name
+                        : activeFolder === 'All'
+                          ? 'My sounds'
+                          : activeFolder
+                    }
+                    keepFolders={visible.length > 1}
+                  />
+                </div>
+              </>
+            )}
+          </div>
           <Button variant="ghost" onClick={stopAll}>
             Stop all
           </Button>
@@ -210,7 +239,7 @@ export default function SoundboardPage(): JSX.Element {
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
             <div className="text-sm text-ink-dim">No sounds here yet</div>
             <div className="text-xs text-ink-faint">
-              Drag audio files anywhere on this page, or use Import.
+              Drag audio files or a friend’s sound pack anywhere on this page, or use Import.
             </div>
           </div>
         ) : (

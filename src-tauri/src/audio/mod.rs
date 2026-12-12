@@ -364,7 +364,7 @@ impl Engine {
 
     /// Clamp a stored trim against the decoded length — the file may have been
     /// replaced since the trim was saved. Returns (start, end, cropped) frames.
-    fn clamp_trim(frames: usize, start: Option<f64>, end: Option<f64>) -> (usize, usize, bool) {
+    pub fn clamp_trim(frames: usize, start: Option<f64>, end: Option<f64>) -> (usize, usize, bool) {
         let duration = frames as f64 / RATE;
         let start_s = start.unwrap_or(0.0).clamp(0.0, duration);
         let end_s = end.unwrap_or(duration).clamp(start_s, duration);

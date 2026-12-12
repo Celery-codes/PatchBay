@@ -1,7 +1,9 @@
 mod app;
 mod audio;
+mod clipboard;
 mod commands;
 mod library;
+mod packs;
 mod tools;
 mod tuna;
 mod types;
@@ -12,8 +14,12 @@ mod vbcable;
 
 pub fn run() {
     tauri::Builder::default()
-        // Must be first: a second launch just surfaces the running instance.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| app::show_window(app)))
+        // Must be first: a second launch just surfaces the running instance
+        // (and hands over a sound pack it was asked to open).
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            app::show_window(app);
+            app::open_packs(app, &args);
+        }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--hidden"]),
@@ -42,6 +48,7 @@ pub fn run() {
             commands::library_remove_folder,
             commands::library_scan_voicemod,
             commands::library_import_voicemod,
+            commands::library_share,
             commands::dialog_pick_audio,
             commands::community_search,
             commands::community_preview,

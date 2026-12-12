@@ -4,6 +4,7 @@ import type { PlaybackMode, Sound } from '@shared/types'
 import { useApp } from '@/state/store'
 import { api } from '@/api'
 import { engine } from '@/audio/engine'
+import ShareSounds from './ShareSounds'
 import { Button, Field, HotkeyInput, Select, Slider } from './controls'
 
 const COLORS = ['#5b8def', '#34d399', '#f59e0b', '#f87171', '#a78bfa', '#22d3ee', '#f472b6', null]
@@ -341,6 +342,15 @@ export default function PadEditor({
               ))}
             </div>
           </Field>
+          {/* Not a Field: that is a <label>, and clicking its text would press a button. */}
+          <div>
+            <div className="mb-1.5 text-xs font-medium text-ink-dim">Share with a friend</div>
+            <ShareSounds ids={[sound.id]} name={sound.name} keepFolders={false} />
+            <div className="mt-1 text-[11px] text-ink-faint">
+              Sends the pad as it was last saved: its sound (cropped), name, icon, color and
+              volume. Hotkeys stay yours.
+            </div>
+          </div>
         </div>
         <div className="mt-5 flex justify-between">
           <Button variant="danger" onClick={() => void remove()}>

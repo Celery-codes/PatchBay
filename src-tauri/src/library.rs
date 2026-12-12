@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 
-use crate::audio::decode;
+use crate::audio::{decode, Engine};
+use crate::packs::{Pack, PackSound, PackWriter};
 use crate::tools::Tools;
 use crate::types::{Library, Sound};
 use crate::voicemod;
@@ -52,6 +53,40 @@ struct Ingested {
     file: String,
     duration_sec: Option<f64>,
 }
+
+/// What became of a sound pack that was imported.
+#[derive(Debug, Default, PartialEq)]
+pub struct PackImport {
+    pub name: String,
+    pub added: usize,
+    /// Sounds the library already had.
+    pub already: usize,
+    pub failed: usize,
+}
+
+impl PackImport {
+    /// One line for the UI.
+    pub fn summary(&self) -> String {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let mut text = if self.added == 0 {
+            format!("You already have every sound in “{}”.", self.name)
+        } else {
+            let mut t = format!("Added {} sound{} from “{}”.", self.added, plural(self.added), self.name);
+            if self.already > 0 {
+                t.push_str(&format!(" {} already in your library.", self.already));
+            }
+            t
+        };
+        if self.failed > 0 {
+            text.push_str(&format!(" {} couldn't be read.", self.failed));
+        }
+        text
+    }
+}
+
+/// Prefix of `origin_path` for a sound that came from a pack; the rest is the
+/// id the sound had where it was first shared from.
+const SHARED_ORIGIN: &str = "shared:";
 
 impl LibraryStore {
     pub fn load(data_dir: &Path) -> Self {
@@ -298,6 +333,166 @@ impl LibraryStore {
         })
     }
 
+    /// Write sounds into a pack file for a friend. Audio is cropped to what
+    /// the pad plays and, when ffmpeg is installed, compressed so the file is
+    /// small enough to send in a chat. Returns how many sounds went in.
+    pub async fn export_pack(
+        &self,
+        tools: &Tools,
+        ids: &[String],
+        name: &str,
+        keep_folders: bool,
+        dest: &Path,
+    ) -> Result<usize, String> {
+        let work = std::env::temp_dir().join(format!("pb-share-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let result = self.write_pack(tools, ids, name, keep_folders, dest, &work).await;
+        let _ = std::fs::remove_dir_all(&work);
+        if result.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        result
+    }
+
+    async fn write_pack(
+        &self,
+        tools: &Tools,
+        ids: &[String],
+        name: &str,
+        keep_folders: bool,
+        dest: &Path,
+        work: &Path,
+    ) -> Result<usize, String> {
+        let mut writer = PackWriter::create(dest, name)?;
+        let (wav, ogg) = (work.join("clip.wav"), work.join("clip.ogg"));
+        for id in ids {
+            if writer.is_full() {
+                break;
+            }
+            let Some(sound) = self.sound(id) else { continue };
+            let src = self.sound_path(&sound);
+            let mut shared = PackSound {
+                // A sound that was itself imported from a pack keeps the id it
+                // was first shared under, so passing it on is still recognised.
+                id: sound
+                    .origin_path
+                    .as_deref()
+                    .and_then(|o| o.strip_prefix(SHARED_ORIGIN))
+                    .unwrap_or(&sound.id)
+                    .to_string(),
+                name: sound.name.clone(),
+                file: String::new(),
+                folder: keep_folders.then(|| sound.folder.clone()),
+                color: sound.color.clone(),
+                icon: sound.icon.clone(),
+                volume: sound.volume,
+                mode: sound.mode.clone(),
+                trim_start_sec: sound.trim_start_sec,
+                trim_end_sec: sound.trim_end_sec,
+            };
+
+            // Decode and crop, so the pack holds only what the pad plays.
+            let cropped = {
+                let (src, wav) = (src.clone(), wav.clone());
+                let trim = (sound.trim_start_sec, sound.trim_end_sec);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let samples = decode::decode_file(&src)?;
+                    let (start, end, _) = Engine::clamp_trim(samples.len() / 2, trim.0, trim.1);
+                    let part = if end > start { &samples[start * 2..end * 2] } else { &samples[..] };
+                    decode::write_wav(&wav, part)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            let (ext, audio) = match cropped {
+                Ok(()) => {
+                    shared.trim_start_sec = None;
+                    shared.trim_end_sec = None;
+                    let _ = std::fs::remove_file(&ogg);
+                    match tools.encode_ogg(&wav, &ogg).await {
+                        Ok(true) => ("ogg".to_string(), std::fs::read(&ogg)),
+                        Ok(false) => ("wav".to_string(), std::fs::read(&wav)),
+                        Err(e) => {
+                            eprintln!("[library] could not compress {}: {e}", sound.name);
+                            ("wav".to_string(), std::fs::read(&wav))
+                        }
+                    }
+                }
+                // Audio only ffmpeg can read, on a PC without it: send the
+                // file as it is and let the crop travel alongside.
+                Err(_) => {
+                    let ext: String = src
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("bin")
+                        .chars()
+                        .filter(char::is_ascii_alphanumeric)
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    (ext, std::fs::read(&src))
+                }
+            };
+            let Ok(audio) = audio else { continue };
+            writer.add(shared, &ext, &audio)?;
+        }
+        let count = writer.len();
+        if count == 0 {
+            return Err("Those sounds couldn't be read, so there is nothing to share.".to_string());
+        }
+        writer.finish()?;
+        Ok(count)
+    }
+
+    /// Add the sounds of a pack a friend shared. A sound with no folder of
+    /// its own goes into `folder`; sounds already in the library are skipped.
+    pub async fn import_pack(&self, tools: &Tools, path: &Path, folder: &str) -> Result<(Library, PackImport), String> {
+        let mut pack = Pack::open(path)?;
+        let mut report = PackImport { name: pack.name.clone(), ..Default::default() };
+        let mut added: Vec<Sound> = Vec::new();
+        for shared in pack.sounds.clone() {
+            let origin = (!shared.id.is_empty()).then(|| format!("{SHARED_ORIGIN}{}", shared.id));
+            if let Some(origin) = &origin {
+                let is_it = |s: &Sound| s.id == shared.id || s.origin_path.as_ref() == Some(origin);
+                let have = self.lib.lock().sounds.iter().any(is_it) || added.iter().any(is_it);
+                if have {
+                    report.already += 1;
+                    continue;
+                }
+            }
+            let Ok(bytes) = pack.audio(&shared) else {
+                report.failed += 1;
+                continue;
+            };
+            let Ok(ing) = self.ingest(tools, bytes, shared.extension()).await else {
+                report.failed += 1;
+                continue;
+            };
+            let mut sound = new_sound(&shared.name, ing.file, "import", shared.folder.as_deref().unwrap_or(folder));
+            sound.duration_sec = ing.duration_sec;
+            sound.color = shared.color;
+            sound.icon = shared.icon;
+            sound.volume = shared.volume;
+            sound.mode = shared.mode;
+            sound.trim_start_sec = shared.trim_start_sec;
+            sound.trim_end_sec = shared.trim_end_sec;
+            sound.origin_path = origin;
+            added.push(sound);
+        }
+        if added.is_empty() && report.already == 0 {
+            return Err(format!("None of the sounds in “{}” could be read.", report.name));
+        }
+        report.added = added.len();
+        let lib = self.mutate(|lib| {
+            for sound in &added {
+                if !lib.folders.contains(&sound.folder) {
+                    lib.folders.push(sound.folder.clone());
+                }
+            }
+            lib.sounds.extend(added);
+        })?;
+        Ok((lib, report))
+    }
+
     /// Save a capture (48 kHz WAV bytes from the trim dialog) into the library.
     pub fn add_capture(&self, wav: &[u8], name: &str, folder: &str, duration_sec: f64) -> Result<Library, String> {
         if !wav.starts_with(b"RIFF") {
@@ -464,6 +659,62 @@ mod tests {
         assert!(lib.sounds.is_empty());
         assert!(!path.exists(), "audio file is deleted with the pad");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_shared_pack_carries_sounds_to_another_library() {
+        let (alice, a_dir) = temp_store();
+        let (bob, b_dir) = temp_store();
+        let tools = Tools::new(None, &a_dir, reqwest::Client::new());
+        tauri::async_runtime::block_on(async {
+            alice.add_folder("Memes").unwrap();
+            let id = alice.add_capture(&wav_bytes(1.0), "Horn", "Memes", 1.0).unwrap().sounds[0].id.clone();
+            alice
+                .update_sound(&serde_json::json!({
+                    "id": id, "color": "#f87171", "icon": "📣", "volume": 0.5, "mode": "hold",
+                    "hotkey": "Control+1", "trimStartSec": 0.25, "trimEndSec": 0.75
+                }))
+                .unwrap();
+            let pack = a_dir.join("Memes.pbsounds");
+            let ids = [id.clone(), "gone".to_string()];
+            assert_eq!(alice.export_pack(&tools, &ids, "Memes", true, &pack).await.unwrap(), 1);
+
+            let (lib, report) = bob.import_pack(&tools, &pack, "General").await.unwrap();
+            assert_eq!(report, PackImport { name: "Memes".into(), added: 1, already: 0, failed: 0 });
+            assert_eq!(lib.folders, vec!["General".to_string(), "Memes".to_string()]);
+            let s = lib.sounds[0].clone();
+            assert_eq!((s.name.as_str(), s.folder.as_str(), s.mode.as_str()), ("Horn", "Memes", "hold"));
+            assert_eq!((s.color.as_deref(), s.icon.as_deref(), s.volume), (Some("#f87171"), Some("📣"), 0.5));
+            assert_eq!(s.hotkey, None, "hotkeys are never shared");
+            assert_ne!(s.id, id);
+            // The crop was applied to the audio itself, so none travels with it.
+            assert_eq!((s.trim_start_sec, s.trim_end_sec), (None, None));
+            let seconds = s.duration_sec.unwrap();
+            assert!((seconds - 0.5).abs() < 0.05, "cropped to half a second, got {seconds}");
+            assert!(bob.sound_path(&s).is_file());
+
+            // Importing it again adds nothing.
+            let (lib, report) = bob.import_pack(&tools, &pack, "General").await.unwrap();
+            assert_eq!((lib.sounds.len(), report.added, report.already), (1, 0, 1));
+            assert!(report.summary().contains("already have"));
+
+            // Passed on by Bob, it is still recognised as the sound Alice has.
+            let passed_on = b_dir.join("From Bob.pbsounds");
+            bob.export_pack(&tools, &[s.id.clone()], "From Bob", false, &passed_on).await.unwrap();
+            let (lib, report) = alice.import_pack(&tools, &passed_on, "General").await.unwrap();
+            assert_eq!((lib.sounds.len(), report.already), (1, 1));
+
+            // Without folders, a sound lands where the importer says.
+            let (carol, c_dir) = temp_store();
+            let (lib, _) = carol.import_pack(&tools, &passed_on, "General").await.unwrap();
+            assert_eq!((lib.sounds[0].folder.as_str(), lib.folders.len()), ("General", 1));
+
+            assert!(alice.export_pack(&tools, &["gone".to_string()], "x", false, &pack).await.is_err());
+            assert!(!pack.exists(), "a failed export leaves no file behind");
+            std::fs::remove_dir_all(&c_dir).ok();
+        });
+        std::fs::remove_dir_all(&a_dir).ok();
+        std::fs::remove_dir_all(&b_dir).ok();
     }
 
     #[test]

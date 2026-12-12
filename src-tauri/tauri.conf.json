@@ -27,6 +27,14 @@
     "shortDescription": "Soundboard and virtual microphone",
     "longDescription": "PatchBay mixes your mic, sound clips and shared app audio into a virtual microphone any program can use.",
     "category": "Utility",
+    "fileAssociations": [
+      {
+        "ext": ["pbsounds"],
+        "name": "PatchBay sound pack",
+        "description": "PatchBay sound pack",
+        "role": "Editor"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

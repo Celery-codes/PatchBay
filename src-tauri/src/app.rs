@@ -27,6 +27,7 @@ use crate::audio::mixer::CaptureSource;
 use crate::audio::voice::VoiceParams;
 use crate::audio::{Engine, PlayMode};
 use crate::library::LibraryStore;
+use crate::packs;
 use crate::tools::Tools;
 use crate::types::{merge_settings, AppSettings, LoopbackStatus, RouterStatus, Sound, UpdateInfo};
 use crate::voices::VoiceStore;
@@ -573,6 +574,33 @@ pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, key_state: ShortcutStat
     });
 }
 
+// ── Opened files ────────────────────────────────────────────────────────────
+
+/// Import the sound packs named on a command line: PatchBay was started by
+/// opening a `.pbsounds` file, or one was opened while it was running.
+pub fn open_packs(app: &AppHandle, args: &[String]) {
+    let paths: Vec<PathBuf> =
+        args.iter().map(PathBuf::from).filter(|p| packs::is_pack(p) && p.is_file()).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = state(&app);
+        for path in paths {
+            let folder = st.library.get().folders.first().cloned().unwrap_or_else(|| "General".to_string());
+            match st.library.import_pack(&st.tools, &path, &folder).await {
+                Ok((lib, _)) => {
+                    let _ = app.emit("library:changed", &lib);
+                }
+                Err(e) => {
+                    let _ = app.emit("app:notice", e);
+                }
+            }
+        }
+    });
+}
+
 // ── Window & tray ───────────────────────────────────────────────────────────
 
 pub fn show_window(app: &AppHandle) {
@@ -907,6 +935,9 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     if !std::env::args().any(|a| a == "--hidden") {
         show_window(app);
     }
+
+    // Started by opening a sound pack: add its sounds.
+    open_packs(app, &std::env::args().skip(1).collect::<Vec<_>>());
 
     // Opening devices can take a moment; don't hold the window up for it.
     let handle = app.clone();

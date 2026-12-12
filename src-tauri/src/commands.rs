@@ -19,7 +19,7 @@ use crate::types::{
     AppSettings, CommunityPage, Library, LoopbackStatus, RouterStatus, ToolStatus, UpdateInfo,
 };
 use crate::voices::{self, VoiceInfo};
-use crate::{tuna, updater, vbcable};
+use crate::{clipboard, packs, tuna, updater, vbcable};
 
 type Res<T> = Result<T, String>;
 
@@ -53,12 +53,97 @@ pub fn library_get(app: AppHandle) -> Library {
     state(&app).library.get()
 }
 
+#[derive(Serialize)]
+pub struct Imported {
+    library: Library,
+    /// Worth telling the user: what a sound pack added, or what went wrong
+    /// with part of the import.
+    notice: Option<String>,
+}
+
+/// Import audio files and `.pbsounds` packs. Fails only if nothing came in.
 #[tauri::command]
-pub async fn library_import_files(app: AppHandle, paths: Vec<String>, folder: String) -> Res<Library> {
+pub async fn library_import_files(app: AppHandle, paths: Vec<String>, folder: String) -> Res<Imported> {
     let st = state(&app);
-    let lib = st.library.import_files(&st.tools, paths, &folder).await?;
-    library_changed(&app, &lib);
-    Ok(lib)
+    let (pack_paths, audio): (Vec<String>, Vec<String>) =
+        paths.into_iter().partition(|p| packs::is_pack(std::path::Path::new(p)));
+    let (mut notes, mut errors, mut imported) = (Vec::new(), Vec::new(), false);
+    for path in &pack_paths {
+        match st.library.import_pack(&st.tools, std::path::Path::new(path), &folder).await {
+            Ok((_, report)) => {
+                imported = true;
+                notes.push(report.summary());
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    if !audio.is_empty() {
+        match st.library.import_files(&st.tools, audio, &folder).await {
+            Ok(_) => imported = true,
+            Err(e) => errors.push(e),
+        }
+    }
+    let library = st.library.get();
+    library_changed(&app, &library);
+    if !imported && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    notes.extend(errors);
+    Ok(Imported { library, notice: (!notes.is_empty()).then(|| notes.join(" ")) })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedPack {
+    sounds: usize,
+    bytes: u64,
+    file_name: String,
+}
+
+/// Pack sounds into one `.pbsounds` file for a friend. `to` is "clipboard"
+/// (the file is copied, ready to paste into a chat) or "file" (a save
+/// dialog; resolves to None if it was cancelled).
+#[tauri::command]
+pub async fn library_share(
+    app: AppHandle,
+    ids: Vec<String>,
+    name: String,
+    keep_folders: bool,
+    to: String,
+) -> Res<Option<SharedPack>> {
+    let file_name = packs::file_name(&name);
+    let to_clipboard = to == "clipboard";
+    let dest = if to_clipboard {
+        // One staging folder, emptied each time: the file must outlive this
+        // call (the clipboard only points at it) but must not pile up.
+        let dir = std::env::temp_dir().join("PatchBay Share");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't prepare the file: {e}"))?;
+        dir.join(&file_name)
+    } else {
+        let (app, file_name) = (app.clone(), file_name.clone());
+        let picked = blocking(move || {
+            app.dialog()
+                .file()
+                .set_title("Save sounds to share")
+                .set_file_name(file_name)
+                .add_filter("PatchBay sounds", &[packs::EXTENSION])
+                .blocking_save_file()
+                .and_then(|f| f.into_path().ok())
+        })
+        .await?;
+        let Some(path) = picked else { return Ok(None) };
+        path
+    };
+    let st = state(&app);
+    let sounds = st.library.export_pack(&st.tools, &ids, &name, keep_folders, &dest).await?;
+    if to_clipboard {
+        let dest = dest.clone();
+        blocking(move || clipboard::copy_file(&dest)).await??;
+    }
+    let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    let file_name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(file_name);
+    Ok(Some(SharedPack { sounds, bytes, file_name }))
 }
 
 #[tauri::command]
@@ -176,7 +261,10 @@ pub async fn dialog_pick_audio(app: AppHandle) -> Res<Vec<String>> {
         app.dialog()
             .file()
             .set_title("Import sounds")
-            .add_filter("Audio", &["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "webm", "mp4", "mkv"])
+            .add_filter(
+                "Audio and sound packs",
+                &["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "webm", "mp4", "mkv", packs::EXTENSION],
+            )
             .blocking_pick_files()
             .unwrap_or_default()
             .into_iter()

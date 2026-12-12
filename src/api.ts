@@ -61,8 +61,22 @@ export const api = {
   },
   library: {
     get: (): Promise<Library> => call('library_get'),
-    importFiles: (paths: string[], folder: string): Promise<Library> =>
+    /** Audio files and `.pbsounds` packs. `notice` is worth showing if set. */
+    importFiles: (
+      paths: string[],
+      folder: string
+    ): Promise<{ library: Library; notice: string | null }> =>
       call('library_import_files', { paths, folder }),
+    /** Pack sounds into one `.pbsounds` file for a friend: copied to the
+        clipboard ready to paste into a chat, or saved with a dialog (null if
+        that was cancelled). `keepFolders` recreates their folders on import. */
+    share: (
+      ids: string[],
+      name: string,
+      keepFolders: boolean,
+      to: 'clipboard' | 'file'
+    ): Promise<{ sounds: number; bytes: number; fileName: string } | null> =>
+      call('library_share', { ids, name, keepFolders, to }),
     importUrl: (url: string, folder: string): Promise<Library> =>
       call('library_import_url', { url, folder }),
     addCapture: async (

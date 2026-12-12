@@ -42,8 +42,9 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac
 rubato = "0.15"
 rustfft = "6"
 hound = "3"
-# Same version the wasapi crate uses, for process names and thread priority.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
+# Same version the wasapi crate uses, for process names, thread priority and
+# putting a shared sound pack on the clipboard.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
 [profile.release]
 opt-level = 3

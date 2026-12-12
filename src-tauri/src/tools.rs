@@ -119,6 +119,26 @@ impl Tools {
         Ok(true)
     }
 
+    /// Compress a WAV to Ogg Vorbis (about a tenth of the size) for sharing.
+    /// `Ok(false)` means ffmpeg is not installed.
+    pub async fn encode_ogg(&self, src: &Path, dest: &Path) -> Result<bool, String> {
+        let Some(ffmpeg) = self.status().ffmpeg else { return Ok(false) };
+        let args: Vec<OsString> = [
+            "-y".into(),
+            "-i".into(),
+            src.as_os_str().to_owned(),
+            "-vn".into(),
+            "-c:a".into(),
+            "libvorbis".into(),
+            "-q:a".into(),
+            "5".into(),
+            dest.as_os_str().to_owned(),
+        ]
+        .to_vec();
+        self.run(&ffmpeg, &args, Duration::from_secs(120)).await?;
+        Ok(true)
+    }
+
     /// Download audio from a link the user has rights to, into `dest_dir`.
     /// Returns the file that landed (its extension depends on the source and
     /// on whether ffmpeg is available).
