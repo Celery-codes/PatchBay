@@ -24,6 +24,7 @@ use tauri_plugin_notification::NotificationExt;
 use crate::audio::devices::{self, DeviceInfo};
 use crate::audio::io::{LoopbackTarget, StreamEvent, StreamKind};
 use crate::audio::mixer::CaptureSource;
+use crate::audio::autotune::Reading;
 use crate::audio::voice::VoiceParams;
 use crate::audio::{Engine, PlayMode};
 use crate::library::LibraryStore;
@@ -152,7 +153,7 @@ fn apply_engine_params(state: &AppState, s: &AppSettings) {
     // An id that no longer exists leaves the mic unchanged rather than guessing.
     let preview = *state.voice_preview.lock();
     let voice = preview.or_else(|| s.voice.enabled.then(|| state.voices.resolve(&s.voice.voice_id)).flatten());
-    state.engine.set_voice(voice);
+    state.engine.set_voice(voice, s.autotune.enabled.then(|| s.autotune.sanitized()));
 }
 
 /// Re-apply the engine settings after something outside `AppSettings`
@@ -509,6 +510,9 @@ pub fn register_hotkeys(app: &AppHandle) {
     if let Some(h) = hk.voice_toggle.filter(|h| !h.is_empty()) {
         wanted.push((h, "voice:toggle".to_string()));
     }
+    if let Some(h) = hk.autotune_toggle.filter(|h| !h.is_empty()) {
+        wanted.push((h, "autotune:toggle".to_string()));
+    }
     for (h, id) in st.voices.hotkeys() {
         wanted.push((h, format!("voice:id:{id}")));
     }
@@ -568,6 +572,9 @@ pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, key_state: ShortcutStat
             toggle_record(&app);
         } else if pressed && action == "voice:toggle" {
             voice_hotkey(&app, None);
+        } else if pressed && action == "autotune:toggle" {
+            let on = state(&app).settings.lock().autotune.enabled;
+            apply_settings(&app, &serde_json::json!({ "autotune": { "enabled": !on } }));
         } else if let Some(id) = action.strip_prefix("voice:id:").filter(|_| pressed) {
             voice_hotkey(&app, Some(id));
         }
@@ -768,6 +775,7 @@ struct MeterFrame {
     master: f32,
     shared: f32,
     capture: f32,
+    tuning: Option<Reading>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spectrum: Option<Vec<u8>>,
 }
@@ -865,6 +873,7 @@ fn spawn_workers(
                 master: levels.master,
                 shared: levels.shared,
                 capture: levels.capture,
+                tuning: levels.tuning,
                 spectrum,
             },
         );

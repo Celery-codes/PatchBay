@@ -7,7 +7,7 @@ import type { MeterFrame } from '@shared/types'
 
 export const SPECTRUM_BARS = 64
 
-let levels: MeterFrame = { mic: 0, master: 0, shared: 0, capture: 0 }
+let levels: MeterFrame = { mic: 0, master: 0, shared: 0, capture: 0, tuning: null }
 let lastFrameAt = 0
 const spectrum = new Uint8Array(SPECTRUM_BARS)
 let spectrumUsers = 0
@@ -26,7 +26,7 @@ export const engine = {
   /** Latest RMS levels (0..1). Falls to zero if frames stop arriving. */
   getLevels(): MeterFrame {
     if (performance.now() - lastFrameAt > 500) {
-      levels = { mic: 0, master: 0, shared: 0, capture: 0 }
+      levels = { mic: 0, master: 0, shared: 0, capture: 0, tuning: null }
     }
     return levels
   },

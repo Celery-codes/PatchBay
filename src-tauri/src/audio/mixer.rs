@@ -34,6 +34,7 @@ use std::sync::Arc;
 use super::dsp::{
     clip_volume_curve, push_frames, Denoiser, DriftReader, Gate, Highpass, Limiter, SmoothGain,
 };
+use super::autotune::Reading;
 use super::voice::VoiceChanger;
 
 pub const SPECTRUM_SIZE: usize = 2048;
@@ -150,6 +151,8 @@ pub struct Levels {
     pub master: f32,
     pub shared: f32,
     pub capture: f32,
+    /// While autotune hears singing: the sung note and the one it is pulled to.
+    pub tuning: Option<Reading>,
 }
 
 pub struct Mixer {
@@ -417,6 +420,7 @@ impl Mixer {
             master: self.master_level.take(),
             shared: self.shared_level.take(),
             capture,
+            tuning: self.voice.as_ref().and_then(|v| v.reading()),
         }
     }
 
@@ -687,7 +691,7 @@ mod tests {
         m.set_clip_gain(1.0);
         // Slow ring modulation at full depth turns a steady tone into a pulsing one.
         let params = VoiceParams { ring_hz: 5.0, ring_mix: 1.0, ..Default::default() };
-        m.set_voice(Some(Box::new(VoiceChanger::new(params))));
+        m.set_voice(Some(Box::new(VoiceChanger::new(params, None))));
         m.render(4800);
         let steady = |buf: &[f32]| {
             let peaks: Vec<f32> = buf.chunks(480).map(peak).collect();

@@ -63,6 +63,9 @@ export interface AppSettings {
     voiceId: string
   }
 
+  /** Pitch correction for the mic, over whatever voice is on (or none). */
+  autotune: AutotuneSettings
+
   /** When false, soundboard/Discover clips are previewed locally only and are
       NOT sent through the virtual mic — your call hears just your raw voice. */
   soundboardToMic: boolean
@@ -87,6 +90,8 @@ export interface AppSettings {
     recordToggle: string | null
     /** Turns the voice changer on and off. */
     voiceToggle: string | null
+    /** Turns autotune on and off. */
+    autotuneToggle: string | null
   }
 
   routerKind: 'vbcable' | 'custom'
@@ -99,6 +104,86 @@ export interface AppSettings {
   closeToTray: boolean
   /** Look for a new version on startup and offer it in the app. */
   autoCheckUpdates: boolean
+}
+
+/** The scales autotune offers. `steps` are semitones above the key; without
+    them every note is allowed, or ('custom') the ones picked by hand.
+    Mirrors `Scale` in src-tauri/src/audio/autotune.rs. */
+export const AUTOTUNE_SCALES = [
+  { id: 'chromatic', label: 'All notes (works with any song)', steps: null },
+  { id: 'major', label: 'Major (happy)', steps: [0, 2, 4, 5, 7, 9, 11] },
+  { id: 'minor', label: 'Minor (sad)', steps: [0, 2, 3, 5, 7, 8, 10] },
+  { id: 'majorPentatonic', label: 'Major pentatonic', steps: [0, 2, 4, 7, 9] },
+  { id: 'minorPentatonic', label: 'Minor pentatonic', steps: [0, 3, 5, 7, 10] },
+  { id: 'blues', label: 'Blues', steps: [0, 3, 5, 6, 7, 10] },
+  { id: 'harmonicMinor', label: 'Harmonic minor', steps: [0, 2, 3, 5, 7, 8, 11] },
+  { id: 'dorian', label: 'Dorian', steps: [0, 2, 3, 5, 7, 9, 10] },
+  { id: 'mixolydian', label: 'Mixolydian', steps: [0, 2, 4, 5, 7, 9, 10] },
+  { id: 'majorChord', label: 'Major chord (big jumps)', steps: [0, 4, 7] },
+  { id: 'minorChord', label: 'Minor chord (big jumps)', steps: [0, 3, 7] },
+  { id: 'custom', label: 'My own notes', steps: null }
+] as const
+
+/** Mirrors `Autotune` in src-tauri/src/audio/autotune.rs, which also enforces
+    the ranges. Levels are 0..1. */
+export interface AutotuneSettings {
+  enabled: boolean
+  /** Root of the scale: 0 = C … 11 = B. */
+  key: number
+  scale: (typeof AUTOTUNE_SCALES)[number]['id']
+  /** Bit n = note n (0 = C) is allowed; used by the 'custom' scale. */
+  customNotes: number
+  /** Time taken to reach the note; 0 = instantly. */
+  speedMs: number
+  amount: number
+  /** How much of the singer's own wobble survives. */
+  humanize: number
+  vibratoCents: number
+  vibratoHz: number
+  /** -1, 0 or 1. */
+  octave: number
+  /** Semitones: apparent size of the speaker. */
+  throat: number
+  harmonyThird: number
+  harmonyFifth: number
+  harmonyUp: number
+  harmonyDown: number
+  warmth: number
+  shineDb: number
+  doubleMix: number
+  echoMix: number
+  echoMs: number
+  echoFeedback: number
+  reverbMix: number
+  reverbSize: number
+  gainDb: number
+}
+
+export const DEFAULT_AUTOTUNE: AutotuneSettings = {
+  enabled: false,
+  key: 0,
+  scale: 'chromatic',
+  customNotes: 0xfff,
+  speedMs: 0,
+  amount: 1,
+  humanize: 0,
+  vibratoCents: 0,
+  vibratoHz: 5.5,
+  octave: 0,
+  throat: 0,
+  harmonyThird: 0,
+  harmonyFifth: 0,
+  harmonyUp: 0,
+  harmonyDown: 0,
+  warmth: 0,
+  shineDb: 3,
+  doubleMix: 0,
+  echoMix: 0,
+  echoMs: 300,
+  echoFeedback: 0.3,
+  reverbMix: 0.1,
+  reverbSize: 0.5,
+  gainDb: 0
 }
 
 /** The effect settings that make up a voice. Mirrors `VoiceParams` in
@@ -209,6 +294,9 @@ export interface MeterFrame {
   master: number
   shared: number
   capture: number
+  /** While autotune hears singing: the sung MIDI note (with a fraction) and
+      the note it is pulled to. */
+  tuning: { sung: number; note: number } | null
   /** 64 bar heights (0-255); present only while a spectrum is on screen. */
   spectrum?: number[]
 }
@@ -310,11 +398,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
   noiseSuppression: true,
   monitorEnabled: false,
   voice: { enabled: false, voiceId: 'deep' },
+  autotune: DEFAULT_AUTOTUNE,
   soundboardToMic: true,
   previewVolume: 1,
   share: { enabled: false, mode: 'system', pid: null, processName: null },
   capture: { source: 'shared', rollingSeconds: 30, clipSeconds: 10 },
-  hotkeys: { clipThat: 'Control+Shift+C', recordToggle: 'Control+Shift+R', voiceToggle: null },
+  hotkeys: {
+    clipThat: 'Control+Shift+C',
+    recordToggle: 'Control+Shift+R',
+    voiceToggle: null,
+    autotuneToggle: null
+  },
   routerKind: 'vbcable',
   setupComplete: false,
   launchOnStartup: false,

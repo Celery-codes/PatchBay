@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::autotune::Autotune;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Sound {
@@ -113,6 +115,8 @@ pub struct HotkeySettings {
     pub record_toggle: Option<String>,
     /// Turns the voice changer on and off.
     pub voice_toggle: Option<String>,
+    /// Turns autotune on and off.
+    pub autotune_toggle: Option<String>,
 }
 
 impl Default for HotkeySettings {
@@ -121,6 +125,7 @@ impl Default for HotkeySettings {
             clip_that: Some("Control+Shift+C".to_string()),
             record_toggle: Some("Control+Shift+R".to_string()),
             voice_toggle: None,
+            autotune_toggle: None,
         }
     }
 }
@@ -149,6 +154,8 @@ pub struct AppSettings {
     pub monitor_enabled: bool,
     /// Voice changer, on the mic path only.
     pub voice: VoiceSettings,
+    /// Pitch correction for the mic, over whatever voice is on (or none).
+    pub autotune: Autotune,
 
     pub soundboard_to_mic: bool,
     pub preview_volume: f32,
@@ -184,6 +191,7 @@ impl Default for AppSettings {
             noise_suppression: true,
             monitor_enabled: false,
             voice: VoiceSettings::default(),
+            autotune: Autotune::default(),
             soundboard_to_mic: true,
             preview_volume: 1.0,
             share: ShareSettings::default(),
@@ -351,6 +359,7 @@ mod tests {
         assert_eq!(s.hotkeys.record_toggle, None);
         assert!(s.noise_suppression, "missing keys take defaults");
         assert!(!s.voice.enabled, "the voice changer is off until asked for");
+        assert!(!s.autotune.enabled, "so is autotune");
         assert!(s.close_to_tray);
 
         let lib = json!({

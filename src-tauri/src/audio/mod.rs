@@ -1,6 +1,7 @@
 //! The native audio engine: owns the mixer, the WASAPI streams feeding and
 //! draining it, and the decoded clip cache.
 
+pub mod autotune;
 pub mod decode;
 pub mod devices;
 pub mod dsp;
@@ -20,6 +21,7 @@ use rustfft::{Fft, FftPlanner};
 use dsp::{clip_volume_curve, Denoiser, DriftReader};
 use io::{LoopbackTarget, OutputSource, StreamEvent, StreamHandle, StreamKind};
 use mixer::{CaptureSource, Levels, Mixer, Route, Voice, SPECTRUM_SIZE};
+use autotune::Autotune;
 use voice::{VoiceChanger, VoiceParams};
 
 const RATE: f64 = 48_000.0;
@@ -76,8 +78,8 @@ pub struct Engine {
     stream_events: Sender<StreamEvent>,
     buffers: Mutex<HashMap<String, Arc<Vec<f32>>>>,
     spectrum: Mutex<Spectrum>,
-    /// The voice currently in the mixer (None = voice changer off).
-    voice: Mutex<Option<VoiceParams>>,
+    /// The voice and autotune currently in the mixer (None = that one is off).
+    voice: Mutex<(Option<VoiceParams>, Option<Autotune>)>,
 }
 
 fn alive(handle: &Option<StreamHandle>) -> bool {
@@ -106,7 +108,7 @@ impl Engine {
                 freq: vec![Complex32::new(0.0, 0.0); SPECTRUM_SIZE],
                 smoothed: vec![0.0; SPECTRUM_SIZE / 2],
             }),
-            voice: Mutex::new(None),
+            voice: Mutex::new((None, None)),
         }
     }
 
@@ -299,31 +301,31 @@ impl Engine {
         self.mixer.lock().set_suppression(denoiser);
     }
 
-    /// Turn the voice changer on with `params`, switch voices, or turn it off
-    /// (None). A no-op when nothing changed, so it is safe to call after every
-    /// settings write.
-    pub fn set_voice(&self, params: Option<VoiceParams>) {
+    /// Set the voice and autotune on the mic; None turns that one off. A no-op
+    /// when nothing changed, so it is safe to call after every settings write.
+    pub fn set_voice(&self, params: Option<VoiceParams>, tune: Option<Autotune>) {
         let mut current = self.voice.lock();
-        if *current == params {
+        if *current == (params, tune) {
             return;
         }
-        match params {
+        // Autotune without a voice runs over one that changes nothing.
+        match params.or(tune.map(|_| VoiceParams::default())) {
             None => {
                 // Taken out under the lock, freed after it is released.
                 let old = self.mixer.lock().set_voice(None);
                 drop(old);
             }
             Some(p) => {
-                let switched = self.mixer.lock().voice_mut().map(|v| v.set_params(p)).is_some();
+                let switched = self.mixer.lock().voice_mut().map(|v| v.set_params(p, tune)).is_some();
                 if !switched {
                     // Built here, off the audio thread: it allocates its buffers.
-                    let changer = Box::new(VoiceChanger::new(p));
+                    let changer = Box::new(VoiceChanger::new(p, tune));
                     let old = self.mixer.lock().set_voice(Some(changer));
                     drop(old);
                 }
             }
         }
-        *current = params;
+        *current = (params, tune);
     }
 
     // ── Clips ────────────────────────────────────────────────────────────────
@@ -539,11 +541,17 @@ mod tests {
         let (cc, _ccr) = std::sync::mpsc::channel();
         let engine = Engine::new(ev, cc);
         assert!(engine.mixer().voice_mut().is_none());
-        engine.set_voice(voice::builtin("deep"));
+        engine.set_voice(voice::builtin("deep"), None);
         assert!(engine.mixer().voice_mut().unwrap().latency_frames() > 0);
-        engine.set_voice(voice::builtin("radio"));
+        engine.set_voice(voice::builtin("radio"), None);
         assert_eq!(engine.mixer().voice_mut().unwrap().latency_frames(), 0, "radio adds no delay");
-        engine.set_voice(None);
+        // Autotune works over a voice, and on its own.
+        let tune = Some(Autotune::default());
+        engine.set_voice(voice::builtin("radio"), tune);
+        assert!(engine.mixer().voice_mut().unwrap().latency_frames() > 0);
+        engine.set_voice(None, tune);
+        assert!(engine.mixer().voice_mut().unwrap().latency_frames() > 0);
+        engine.set_voice(None, None);
         assert!(engine.mixer().voice_mut().is_none());
     }
 

@@ -3,6 +3,7 @@ import { useApp } from '@/state/store'
 import { api } from '@/api'
 import { NEUTRAL_VOICE } from '@shared/types'
 import type { VoicePreset } from '@shared/types'
+import AutotuneCard from './AutotuneCard'
 import Meter from './Meter'
 import VoiceEditor, { EditorTarget } from './VoiceEditor'
 import { Button, Field, HotkeyInput, Toggle } from './controls'
@@ -155,6 +156,8 @@ export default function VoicesPage(): JSX.Element {
             </Field>
           </div>
         </section>
+
+        <AutotuneCard voice={enabled && current ? current : null} />
 
         {error && (
           <div role="alert" className="rounded-lg border border-danger/40 px-3 py-2 text-[12px] text-danger">

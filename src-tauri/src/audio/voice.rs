@@ -3,7 +3,12 @@
 //! ```text
 //!   mic ─ [vocoder: pitch · formant · layer · robot · whisper] ─ ring mod ─ drive
 //!       ─ EQ / band-limit ─ crush ─ tremolo ─ chorus ─ echo ─ reverb ─ gain
+//!       ─ [autotune effects: warmth · shine · double · echo · reverb · gain]
 //! ```
+//!
+//! Autotune is a switch of its own that works on top of any voice, or alone:
+//! the vocoder corrects the pitch and sings the harmonies (see `autotune.rs`),
+//! and its effects follow the voice's own.
 //!
 //! A voice is nothing but a [`VoiceParams`] value: plain numbers, no code, so
 //! voices can be saved and shared as small files. Every stage is skipped when
@@ -20,6 +25,7 @@ use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 
+use super::autotune::{Autotune, PitchTracker, Reading, Tuner, HARMONIES};
 use super::dsp::{db_to_gain, SAMPLE_RATE};
 
 /// One voice. Neutral values (the default) leave the mic untouched.
@@ -334,6 +340,7 @@ fn semitones(st: f32) -> f32 {
 }
 
 struct VocoderCfg {
+    /// Semitones, like `layer`.
     pitch: f32,
     layer: f32,
     layer_mix: f32,
@@ -342,7 +349,11 @@ struct VocoderCfg {
     robot: f32,
     robot_hz: f32,
     whisper: f32,
+    tune: Option<Autotune>,
 }
+
+/// Every pitched copy of the voice: itself, the second voice, the harmonies.
+const LAYERS: usize = 2 + HARMONIES;
 
 /// Phase vocoder with a separated spectral envelope. Each frame is split into
 /// envelope (formants, from the cepstrum) and excitation (pitch). The
@@ -373,7 +384,9 @@ struct Vocoder {
     env_warped: Vec<f32>,
     syn_mag: Vec<f32>,
     syn_freq: Vec<f32>,
-    sum_phase: [Vec<f32>; 2],
+    sum_phase: [Vec<f32>; LAYERS],
+    tracker: PitchTracker,
+    tuner: Tuner,
     rng: u32,
     /// Smoothed loudness-matching gain for the shifted voice.
     loudness: f32,
@@ -388,11 +401,14 @@ impl Vocoder {
         let inv = planner.plan_fft_inverse(N);
         let scratch_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
         let zero = Complex32::new(0.0, 0.0);
+        let window: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (TAU * i as f32 / N as f32).cos()).collect();
         Self {
+            tracker: PitchTracker::new(&window),
+            tuner: Tuner::new(HOP),
             fwd,
             inv,
             scratch: vec![zero; scratch_len],
-            window: (0..N).map(|i| 0.5 - 0.5 * (TAU * i as f32 / N as f32).cos()).collect(),
+            window,
             in_fifo: vec![0.0; N],
             carrier_fifo: vec![0.0; N],
             out_fifo: vec![0.0; N],
@@ -410,7 +426,7 @@ impl Vocoder {
             env_warped: vec![0.0; HALF + 1],
             syn_mag: vec![0.0; HALF + 1],
             syn_freq: vec![0.0; HALF + 1],
-            sum_phase: [vec![0.0; HALF + 1], vec![0.0; HALF + 1]],
+            sum_phase: std::array::from_fn(|_| vec![0.0; HALF + 1]),
             rng: 0x2545_f491,
             loudness: 1.0,
             saw_phase: 0.0,
@@ -426,10 +442,18 @@ impl Vocoder {
             buf.fill(0.0);
         }
         self.last_phase.fill(0.0);
-        self.sum_phase[0].fill(0.0);
-        self.sum_phase[1].fill(0.0);
+        for phase in self.sum_phase.iter_mut() {
+            phase.fill(0.0);
+        }
+        self.reset_tuning();
         self.rover = VOCODER_LATENCY;
         self.saw_prev = 0.0;
+    }
+
+    /// Forget the melody, so autotune starts afresh when it is switched on.
+    fn reset_tuning(&mut self) {
+        self.tracker.reset();
+        self.tuner.reset();
     }
 
     /// Flat-spectrum buzz for the robot voice: the first difference of a
@@ -503,6 +527,12 @@ impl Vocoder {
             self.freq[k] = k as f32 + delta * OSAMP as f32 / TAU;
         }
 
+        // Autotune: find the note in this very frame, and how far to move it.
+        let tuned = cfg.tune.as_ref().map(|tune| {
+            let sung = self.tracker.detect(&self.buf);
+            (self.tuner.step(sung, cfg.pitch, tune), tune.harmony_levels())
+        });
+
         // Spectral envelope. Take the local maximum around each bin first, so
         // the envelope rides the tops of the harmonics instead of sagging into
         // the gaps between them, then smooth its log through the cepstrum.
@@ -536,11 +566,22 @@ impl Vocoder {
         self.spec.fill(zero);
 
         // The voice itself, pitch-shifted, plus the optional second layer.
-        let layer_on = cfg.layer_mix > 0.0;
-        let level = cfg.voice / (1.0 + 0.5 * cfg.layer_mix);
-        let layers = [(cfg.pitch, level, true), (cfg.layer, level * cfg.layer_mix, layer_on)];
-        for (n, (ratio, weight, on)) in layers.into_iter().enumerate() {
-            if !on || weight <= 0.0 {
+        // (and autotune's harmonies). Each is a pitch and a level.
+        let mut layers = [(0.0f32, 0.0f32); LAYERS];
+        let correction = tuned.map_or(0.0, |(shift, _)| shift.semitones);
+        layers[0] = (cfg.pitch + correction, 1.0);
+        layers[1] = (cfg.layer + correction, cfg.layer_mix);
+        if let Some((shift, levels)) = tuned {
+            for (i, level) in levels.into_iter().enumerate() {
+                layers[2 + i] = (layers[0].0 + shift.intervals[i], level * shift.voiced);
+            }
+        }
+        // Make room for the extra singers, so a choir is fuller, not louder.
+        let extra: f32 = layers[1..].iter().map(|l| l.1).sum();
+        let level = cfg.voice / (1.0 + 0.5 * extra);
+        for (n, (pitch, mix)) in layers.into_iter().enumerate() {
+            let (ratio, weight) = (semitones(pitch), level * mix);
+            if weight <= 1e-4 {
                 continue;
             }
             self.syn_mag.fill(0.0);
@@ -771,6 +812,129 @@ impl Reverb {
 const CHORUS_LEN: usize = 4096;
 const CHORUS_BASE_MS: f32 = 12.0;
 const ECHO_LEN: usize = 57_600; // 1.2 s
+
+/// A copy of the voice at a slowly wandering delay.
+struct Chorus {
+    buf: Vec<f32>,
+    pos: usize,
+    phase: f32,
+}
+
+impl Chorus {
+    fn new() -> Self {
+        Self { buf: vec![0.0; CHORUS_LEN], pos: 0, phase: 0.0 }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32, mix: f32, rate_hz: f32, depth_ms: f32) -> f32 {
+        self.buf[self.pos] = x;
+        self.phase = (self.phase + rate_hz / SAMPLE_RATE).fract();
+        let delay_ms = CHORUS_BASE_MS + depth_ms * (TAU * self.phase).sin();
+        let delay = delay_ms / 1000.0 * SAMPLE_RATE;
+        let whole = delay as usize;
+        let t = delay - whole as f32;
+        let a = self.buf[(self.pos + CHORUS_LEN - whole) % CHORUS_LEN];
+        let b = self.buf[(self.pos + CHORUS_LEN - whole - 1) % CHORUS_LEN];
+        self.pos = (self.pos + 1) % CHORUS_LEN;
+        x * (1.0 - mix) + (a + (b - a) * t) * mix
+    }
+}
+
+struct Echo {
+    buf: Vec<f32>,
+    pos: usize,
+    delay: usize,
+}
+
+impl Echo {
+    fn new() -> Self {
+        Self { buf: vec![0.0; ECHO_LEN], pos: 0, delay: 12_000 }
+    }
+
+    fn set_time(&mut self, ms: f32) {
+        self.delay = ((ms / 1000.0 * SAMPLE_RATE) as usize).clamp(1, ECHO_LEN - 1);
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32, mix: f32, feedback: f32) -> f32 {
+        let delayed = self.buf[(self.pos + ECHO_LEN - self.delay) % ECHO_LEN];
+        self.buf[self.pos] = flush(x + delayed * feedback);
+        self.pos = (self.pos + 1) % ECHO_LEN;
+        x + delayed * mix
+    }
+}
+
+fn drive_gains(amount: f32) -> (f32, f32) {
+    (1.0 + amount * 24.0, 1.0 / (1.0 + amount * 2.5))
+}
+
+fn reverb_feedback(size: f32) -> f32 {
+    0.7 + 0.28 * size
+}
+
+/// What autotune adds after the pitch has been corrected.
+struct TuneFx {
+    drive: (f32, f32),
+    shine: Biquad,
+    double: Chorus,
+    echo: Echo,
+    reverb: Reverb,
+    reverb_feedback: f32,
+    gain: f32,
+}
+
+impl TuneFx {
+    fn new() -> Self {
+        Self {
+            drive: (1.0, 1.0),
+            shine: Biquad::new(),
+            double: Chorus::new(),
+            echo: Echo::new(),
+            reverb: Reverb::new(),
+            reverb_feedback: reverb_feedback(0.5),
+            gain: 1.0,
+        }
+    }
+
+    /// Silence the tails, so old echoes do not play when it comes back on.
+    fn clear(&mut self) {
+        self.double.buf.fill(0.0);
+        self.echo.buf.fill(0.0);
+        for (buf, _, store) in self.reverb.combs.iter_mut() {
+            buf.fill(0.0);
+            *store = 0.0;
+        }
+        for (buf, _) in self.reverb.allpasses.iter_mut() {
+            buf.fill(0.0);
+        }
+    }
+
+    fn set(&mut self, t: &Autotune) {
+        // Warmth is gentle saturation: a fraction of the distortion effect.
+        self.drive = drive_gains(t.warmth * 0.25);
+        self.shine.set_shelf(5000.0, t.shine_db, true);
+        self.echo.set_time(t.echo_ms);
+        self.reverb_feedback = reverb_feedback(t.reverb_size);
+        self.gain = db_to_gain(t.gain_db);
+    }
+
+    #[inline]
+    fn process(&mut self, mut x: f32, t: &Autotune) -> f32 {
+        if t.warmth > 0.0 {
+            x = (x * self.drive.0).tanh() * self.drive.1;
+        }
+        if t.shine_db > 0.0 {
+            x = self.shine.process(x);
+        }
+        // These three always run, even at zero, so that turning one up never
+        // replays something from the last time it was on.
+        x = self.double.process(x, t.double_mix * 0.5, 0.7, 3.0);
+        x = self.echo.process(x, t.echo_mix, t.echo_feedback);
+        let wet = self.reverb.process(x, self.reverb_feedback);
+        x = x * (1.0 - t.reverb_mix) + wet * t.reverb_mix;
+        x * self.gain
+    }
+}
 /// Fade-in after the changer is switched on or its latency changes.
 const FADE_STEP: f32 = 1.0 / 960.0; // 20 ms
 
@@ -793,33 +957,31 @@ pub struct VoiceChanger {
     /// Quantiser steps per unit of amplitude.
     crush_steps: f32,
     tremolo_phase: f32,
-    chorus: Vec<f32>,
-    chorus_pos: usize,
-    chorus_phase: f32,
-    echo: Vec<f32>,
-    echo_pos: usize,
-    echo_delay: usize,
+    chorus: Chorus,
+    echo: Echo,
     reverb: Reverb,
     reverb_feedback: f32,
     gain: f32,
+    tune_fx: TuneFx,
 }
 
 impl VoiceChanger {
     /// Allocates a few hundred KB: build it off the audio thread.
-    pub fn new(params: VoiceParams) -> Self {
+    pub fn new(params: VoiceParams, tune: Option<Autotune>) -> Self {
         let mut vc = Self {
             p: VoiceParams::default(),
             vocoder: Vocoder::new(),
             vocoder_on: false,
             cfg: VocoderCfg {
-                pitch: 1.0,
-                layer: 1.0,
+                pitch: 0.0,
+                layer: 0.0,
                 layer_mix: 0.0,
                 formant: 1.0,
                 voice: 1.0,
                 robot: 0.0,
                 robot_hz: 110.0,
                 whisper: 0.0,
+                tune: None,
             },
             fade: 0.0,
             ring_phase: 0.0,
@@ -833,27 +995,33 @@ impl VoiceChanger {
             crush_held: 0.0,
             crush_steps: 1.0,
             tremolo_phase: 0.0,
-            chorus: vec![0.0; CHORUS_LEN],
-            chorus_pos: 0,
-            chorus_phase: 0.0,
-            echo: vec![0.0; ECHO_LEN],
-            echo_pos: 0,
-            echo_delay: 12_000,
+            chorus: Chorus::new(),
+            echo: Echo::new(),
             reverb: Reverb::new(),
-            reverb_feedback: 0.84,
+            reverb_feedback: reverb_feedback(0.5),
             gain: 1.0,
+            tune_fx: TuneFx::new(),
         };
-        vc.set_params(params);
+        vc.set_params(params, tune);
         vc
     }
 
-    /// Switch to another voice (or apply an edit). Cheap and allocation-free,
-    /// so it is safe to call while holding the mixer lock.
-    pub fn set_params(&mut self, params: VoiceParams) {
+    /// Switch to another voice, turn autotune on or off, or apply an edit to
+    /// either. Cheap and allocation-free, so it is safe to call while holding
+    /// the mixer lock.
+    pub fn set_params(&mut self, params: VoiceParams, tune: Option<Autotune>) {
         let p = params.sanitized();
         self.p = p;
+        let tune = tune.map(Autotune::sanitized);
+        if tune.is_some() && self.cfg.tune.is_none() {
+            self.vocoder.reset_tuning();
+            self.tune_fx.clear();
+        }
+        if let Some(t) = &tune {
+            self.tune_fx.set(t);
+        }
 
-        let vocoder_on = p.needs_vocoder();
+        let vocoder_on = p.needs_vocoder() || tune.is_some();
         if vocoder_on != self.vocoder_on {
             // The latency just changed: restart from silence rather than
             // splice two differently delayed signals together.
@@ -862,18 +1030,18 @@ impl VoiceChanger {
             self.vocoder_on = vocoder_on;
         }
         self.cfg = VocoderCfg {
-            pitch: semitones(p.pitch),
-            layer: semitones(p.layer_pitch),
+            pitch: p.pitch,
+            layer: p.layer_pitch,
             layer_mix: p.layer_mix,
-            formant: semitones(p.formant),
+            formant: semitones((p.formant + tune.map_or(0.0, |t| t.throat)).clamp(-12.0, 12.0)),
             voice: (1.0 - p.robot_mix - p.whisper_mix).max(0.0),
             robot: p.robot_mix,
             robot_hz: p.robot_hz,
             whisper: p.whisper_mix,
+            tune,
         };
 
-        self.drive_pre = 1.0 + p.drive * 24.0;
-        self.drive_post = 1.0 / (1.0 + p.drive * 2.5);
+        (self.drive_pre, self.drive_post) = drive_gains(p.drive);
         self.low_shelf.set_shelf(250.0, p.low_db, false);
         self.high_shelf.set_shelf(3500.0, p.high_db, true);
         for f in self.band_low.iter_mut() {
@@ -883,9 +1051,15 @@ impl VoiceChanger {
             f.set_pass(p.band_high_hz, false);
         }
         self.crush_steps = 2f32.powf(p.crush_bits - 1.0);
-        self.echo_delay = ((p.echo_ms / 1000.0 * SAMPLE_RATE) as usize).clamp(1, ECHO_LEN - 1);
-        self.reverb_feedback = 0.7 + 0.28 * p.reverb_size;
+        self.echo.set_time(p.echo_ms);
+        self.reverb_feedback = reverb_feedback(p.reverb_size);
         self.gain = db_to_gain(p.gain_db);
+    }
+
+    /// The note being sung and the one it is pulled to, while autotune is on
+    /// and someone is singing.
+    pub fn reading(&self) -> Option<Reading> {
+        self.cfg.tune.and_then(|_| self.vocoder.tuner.reading())
     }
 
     /// Delay this voice adds, in frames.
@@ -947,28 +1121,19 @@ impl VoiceChanger {
                 x *= 1.0 - p.tremolo_depth * (0.5 + 0.5 * (TAU * self.tremolo_phase).sin());
             }
             if p.chorus_mix > 0.0 {
-                self.chorus[self.chorus_pos] = x;
-                self.chorus_phase = (self.chorus_phase + p.chorus_rate_hz / SAMPLE_RATE).fract();
-                let delay_ms = CHORUS_BASE_MS + p.chorus_depth_ms * (TAU * self.chorus_phase).sin();
-                let delay = delay_ms / 1000.0 * SAMPLE_RATE;
-                let whole = delay as usize;
-                let t = delay - whole as f32;
-                let a = self.chorus[(self.chorus_pos + CHORUS_LEN - whole) % CHORUS_LEN];
-                let b = self.chorus[(self.chorus_pos + CHORUS_LEN - whole - 1) % CHORUS_LEN];
-                self.chorus_pos = (self.chorus_pos + 1) % CHORUS_LEN;
-                x = x * (1.0 - p.chorus_mix) + (a + (b - a) * t) * p.chorus_mix;
+                x = self.chorus.process(x, p.chorus_mix, p.chorus_rate_hz, p.chorus_depth_ms);
             }
             if p.echo_mix > 0.0 {
-                let delayed = self.echo[(self.echo_pos + ECHO_LEN - self.echo_delay) % ECHO_LEN];
-                self.echo[self.echo_pos] = flush(x + delayed * p.echo_feedback);
-                self.echo_pos = (self.echo_pos + 1) % ECHO_LEN;
-                x += delayed * p.echo_mix;
+                x = self.echo.process(x, p.echo_mix, p.echo_feedback);
             }
             if p.reverb_mix > 0.0 {
                 let wet = self.reverb.process(x, self.reverb_feedback);
                 x = x * (1.0 - p.reverb_mix) + wet * p.reverb_mix;
             }
             x *= self.gain;
+            if let Some(tune) = &self.cfg.tune {
+                x = self.tune_fx.process(x, tune);
+            }
 
             if self.fade < 1.0 {
                 x *= self.fade;
@@ -1026,8 +1191,12 @@ mod tests {
         dot / (rms(a) * rms(b) * a.len() as f32)
     }
 
-    fn run(params: VoiceParams, mut buf: Vec<f32>) -> Vec<f32> {
-        let mut vc = VoiceChanger::new(params);
+    fn run(params: VoiceParams, buf: Vec<f32>) -> Vec<f32> {
+        run_tuned(params, None, buf)
+    }
+
+    fn run_tuned(params: VoiceParams, tune: Option<Autotune>, mut buf: Vec<f32>) -> Vec<f32> {
+        let mut vc = VoiceChanger::new(params, tune);
         // Odd block sizes, as the device threads deliver them.
         for block in buf.chunks_mut(2 * 441) {
             vc.process(block);
@@ -1047,14 +1216,15 @@ mod tests {
     fn vocoder_at_unity_keeps_level_and_pitch() {
         let mut v = Vocoder::new();
         let cfg = VocoderCfg {
-            pitch: 1.0,
-            layer: 1.0,
+            pitch: 0.0,
+            layer: 0.0,
             layer_mix: 0.0,
             formant: 1.0,
             voice: 1.0,
             robot: 0.0,
             robot_hz: 110.0,
             whisper: 0.0,
+            tune: None,
         };
         let input = left(&sine(220.0, 48_000, 0.4));
         let out: Vec<f32> = input.iter().map(|x| v.tick(*x, &cfg)).collect();
@@ -1178,11 +1348,11 @@ mod tests {
 
     #[test]
     fn switching_voices_never_clicks_from_stale_audio() {
-        let mut vc = VoiceChanger::new(VoiceParams { pitch: 5.0, ..Default::default() });
+        let mut vc = VoiceChanger::new(VoiceParams { pitch: 5.0, ..Default::default() }, None);
         let mut loud = sine(220.0, 9600, 0.5);
         vc.process(&mut loud);
-        vc.set_params(VoiceParams::default()); // vocoder leaves the chain
-        vc.set_params(VoiceParams { pitch: -5.0, ..Default::default() }); // and comes back
+        vc.set_params(VoiceParams::default(), None); // vocoder leaves the chain
+        vc.set_params(VoiceParams { pitch: -5.0, ..Default::default() }, None); // and comes back
         let mut silence = vec![0.0f32; 9600 * 2];
         vc.process(&mut silence);
         assert!(silence.iter().all(|s| s.abs() < 1e-6), "old audio must not resurface");
@@ -1195,5 +1365,151 @@ mod tests {
         assert_eq!((p.pitch, p.layer_mix, p.reverb_mix), (4.0, 0.5, 0.0));
         let text = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<VoiceParams>(&text).unwrap(), p);
+    }
+
+    // ── Autotune ─────────────────────────────────────────────────────────────
+
+    use crate::audio::autotune::Scale;
+
+    /// Autotune with no effects, so only the pitch work is measured.
+    fn dry() -> Autotune {
+        Autotune { enabled: true, shine_db: 0.0, reverb_mix: 0.0, ..Default::default() }
+    }
+
+    fn note_hz(note: f32) -> f32 {
+        440.0 * 2f32.powf((note - 69.0) / 12.0)
+    }
+
+    /// Strength of one frequency in a signal.
+    fn tone(x: &[f32], hz: f32) -> f32 {
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (i, s) in x.iter().enumerate() {
+            let w = 0.5 - 0.5 * (TAU * i as f32 / x.len() as f32).cos();
+            let (sin, cos) = (TAU * ((hz * i as f32 / SAMPLE_RATE).fract())).sin_cos();
+            re += s * w * cos;
+            im += s * w * sin;
+        }
+        4.0 * (re * re + im * im).sqrt() / x.len() as f32
+    }
+
+    #[test]
+    fn autotune_pulls_an_off_key_voice_onto_the_note() {
+        // 35 cents flat of A3; the nearest semitone is A3 itself.
+        let flat = note_hz(57.0 - 0.35);
+        let out = run_tuned(VoiceParams::default(), Some(dry()), voiced(flat, 96_000));
+        let tail = &out[48_000..];
+        let (on, off) = (tone(tail, 220.0), tone(tail, flat));
+        assert!(on > 0.1 && on > 8.0 * off, "A3 {on}, where it was sung {off}");
+        let ratio = rms(tail) / rms(&left(&voiced(flat, 96_000))[48_000..]);
+        assert!((0.7..1.4).contains(&ratio), "level should hold, got {ratio}");
+        // In F major there is no B: a sung B3 has to go elsewhere.
+        let tune = Autotune { scale: Scale::Major, key: 5, ..dry() };
+        let out = run_tuned(VoiceParams::default(), Some(tune), voiced(note_hz(59.2), 96_000));
+        let tail = &out[48_000..];
+        assert!(tone(tail, note_hz(60.0)) > 8.0 * tone(tail, note_hz(59.2)), "B must become C");
+    }
+
+    #[test]
+    fn a_slide_becomes_steps() {
+        // One second sliding evenly from A3 up to C4.
+        let mut phase = 0.0f32;
+        let slide: Vec<f32> = (0..48_000)
+            .flat_map(|i| {
+                phase = (phase + note_hz(57.0 + 3.0 * i as f32 / 48_000.0) / SAMPLE_RATE).fract();
+                let s: f32 = (1..=12).map(|h| (TAU * phase * h as f32).sin() / h as f32).sum();
+                [s * 0.2, s * 0.2]
+            })
+            .collect();
+        let tuned = run_tuned(VoiceParams::default(), Some(dry()), slide.clone());
+        // Just short of the change of note, the slide is half a semitone away.
+        for (at, note) in [(0.28, 58.0), (0.60, 59.0), (0.72, 59.0)] {
+            let centre = (at * 48_000.0) as usize + VOCODER_LATENCY - HALF;
+            let part = &tuned[centre - 2400..centre + 2400];
+            let (on, next) = (tone(part, 3.0 * note_hz(note)), tone(part, 3.0 * note_hz(note + 0.5)));
+            assert!(on > 2.0 * next, "at {at}s: note {note} {on}, between notes {next}");
+        }
+    }
+
+    #[test]
+    fn harmonies_add_singers_in_key() {
+        let root = voiced(note_hz(60.0), 96_000);
+        let c_major = Autotune { scale: Scale::Major, ..dry() };
+        let alone = run_tuned(VoiceParams::default(), Some(c_major), root.clone());
+        let choir = Autotune { harmony_third: 0.8, harmony_down: 0.8, ..c_major };
+        let together = run_tuned(VoiceParams::default(), Some(choir), root);
+        // E above, and C below by its third harmonic: a voice carries little
+        // at the very bottom, and nobody else here sings that G.
+        for (note, harmonic) in [(64.0, 1.0), (48.0, 3.0)] {
+            let hz = harmonic * note_hz(note);
+            let (without, with) = (tone(&alone[48_000..], hz), tone(&together[48_000..], hz));
+            assert!(with > 0.03 && with > 10.0 * without, "note {note}: {without} then {with}");
+        }
+        assert!(rms(&together[48_000..]) < 1.6 * rms(&alone[48_000..]), "fuller, not louder");
+    }
+
+    #[test]
+    fn autotune_leaves_breath_alone_and_works_over_every_voice() {
+        let hiss: Vec<f32> = {
+            let mut rng = 1u32;
+            (0..48_000)
+                .flat_map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    let s = (rng as f32 / u32::MAX as f32 - 0.5) * 0.2;
+                    [s, s]
+                })
+                .collect()
+        };
+        let choir = Autotune { harmony_up: 1.0, harmony_fifth: 1.0, ..dry() };
+        let out = run_tuned(VoiceParams::default(), Some(choir), hiss.clone());
+        let ratio = rms(&out[24_000..]) / rms(&left(&hiss)[24_000..]);
+        assert!((0.7..1.3).contains(&ratio), "breath should pass through, got {ratio}");
+
+        let everything = Autotune {
+            harmony_third: 1.0, harmony_fifth: 1.0, harmony_up: 1.0, harmony_down: 1.0,
+            vibrato_cents: 200.0, octave: 1, throat: 12.0, warmth: 1.0, shine_db: 12.0, double_mix: 1.0,
+            echo_mix: 1.0, echo_feedback: 0.9, reverb_mix: 1.0, reverb_size: 1.0,
+            ..dry()
+        };
+        for voice in builtin_voices() {
+            for tune in [dry(), everything] {
+                let out = run_tuned(voice.params, Some(tune), voiced(130.0, 96_000));
+                assert!(out.iter().all(|s| s.is_finite() && s.abs() < 20.0), "{}: unstable", voice.id);
+                assert!(rms(&out[48_000..]) > 0.01, "{}: inaudible", voice.id);
+            }
+        }
+    }
+
+    #[test]
+    fn autotune_echo_repeats_and_never_returns_from_the_last_time_it_was_on() {
+        let tune = Autotune { echo_mix: 0.8, echo_ms: 400.0, echo_feedback: 0.5, ..dry() };
+        let mut buf = voiced(220.0, 9_600); // 0.2 s of voice, then silence
+        buf.resize(96_000 * 2, 0.0);
+        let mut vc = VoiceChanger::new(VoiceParams::default(), Some(tune));
+        let mut first = buf.clone();
+        vc.process(&mut first);
+        let first = left(&first);
+        let start = VOCODER_LATENCY + 19_200; // 400 ms later
+        assert!(rms(&first[start + 2400..start + 7200]) > 0.02, "the repeat is missing");
+        assert!(rms(&first[14_400..18_000]) < 0.005, "silence between voice and repeat");
+
+        vc.process(&mut buf[..19_200]);
+        vc.set_params(VoiceParams::default(), None);
+        vc.set_params(VoiceParams::default(), Some(tune));
+        let mut silence = vec![0.0f32; 96_000];
+        vc.process(&mut silence);
+        assert!(silence.iter().all(|s| s.abs() < 1e-6), "an old echo came back");
+    }
+
+    #[test]
+    fn autotune_reports_the_note_only_while_it_is_on() {
+        let mut vc = VoiceChanger::new(VoiceParams::default(), Some(dry()));
+        vc.process(&mut voiced(note_hz(57.3), 24_000));
+        let r = vc.reading().expect("someone is singing");
+        assert!((r.sung - 57.3).abs() < 0.1 && r.note == 57, "{r:?}");
+        assert_eq!(vc.latency_frames(), VOCODER_LATENCY);
+        vc.set_params(VoiceParams::default(), None);
+        assert_eq!((vc.reading(), vc.latency_frames()), (None, 0), "off costs nothing");
     }
 }
